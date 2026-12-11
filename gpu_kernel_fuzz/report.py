@@ -26,6 +26,7 @@ def write_reports(
                 "cases": r.cases,
                 "corpus_replayed": r.corpus_replayed,
                 "corpus_added": r.corpus_added,
+                "corpus_size": r.corpus_replayed + r.corpus_added,
                 "invalid": r.invalid,
                 "error": r.error,
                 "seconds": round(r.seconds, 2),

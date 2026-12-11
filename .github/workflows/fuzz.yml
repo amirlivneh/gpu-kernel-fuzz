@@ -136,3 +136,71 @@ jobs:
         with:
           path: corpus/${{ matrix.project }}
           key: corpus-${{ matrix.project }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # Corpus growth dashboard. Collects every report-<project> artifact of this
+  # workflow that is not yet in the history (so it backfills on its first run
+  # and picks up long manual runs once they finish), renders a static page,
+  # and keeps the history in the Actions cache. The page is always uploaded as
+  # the "corpus-dashboard" artifact and summarized in the job summary; set the
+  # repository variable DASHBOARD_PAGES to "true" (with Pages set to deploy
+  # from GitHub Actions) to also publish it on GitHub Pages.
+  dashboard:
+    needs: fuzz
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore history
+        uses: actions/cache/restore@v4
+        with:
+          path: dashboard-history
+          key: dashboard-history-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: dashboard-history-
+
+      - name: Collect reports and render
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/corpus-dashboard.py collect --repo "${{ github.repository }}" --history dashboard-history/history.json
+          url=""
+          if [ "${{ vars.DASHBOARD_PAGES }}" = "true" ]; then
+            url="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
+          fi
+          python3 scripts/corpus-dashboard.py render --history dashboard-history/history.json --out dashboard --url "$url"
+          cat dashboard/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save history
+        uses: actions/cache/save@v4
+        with:
+          path: dashboard-history
+          key: dashboard-history-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload dashboard
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-dashboard
+          path: dashboard
+
+      - name: Upload Pages artifact
+        if: vars.DASHBOARD_PAGES == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dashboard
+
+  publish-dashboard:
+    needs: dashboard
+    if: vars.DASHBOARD_PAGES == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

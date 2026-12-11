@@ -93,6 +93,28 @@ project it:
    repository's Actions > Caches page, or run the fuzzer locally with
    `--corpus`.
 
+### Corpus growth dashboard
+
+After the fuzz jobs, a `dashboard` job charts, per project and target and
+run over run: corpus entries, interpreter coverage features, kernel lines
+covered, cases run, findings, and kernels never launched. It downloads every
+`report-<project>` artifact it has not seen yet (so the first run backfills
+all runs whose artifacts have not expired, and a long manual run is picked
+up when it finishes), appends one record per target to a history kept in the
+Actions cache, and renders a self-contained page with
+`scripts/corpus-dashboard.py`. The latest numbers, with the change since each
+target's previous run, go to the job summary; the page is uploaded as the
+`corpus-dashboard` artifact (open `index.html`). To serve it on GitHub
+Pages, set Settings > Pages > Source to "GitHub Actions" and the repository
+variable `DASHBOARD_PAGES` to `true`.
+
+To build it locally (needs `gh` signed in):
+
+```sh
+python scripts/corpus-dashboard.py collect --repo amirlivneh/gpu-kernel-fuzz --history history.json
+python scripts/corpus-dashboard.py render --history history.json --out dashboard
+```
+
 ### GPU runners
 
 GitHub's standard runners have no GPU. Without one, Triton kernels run on
