@@ -135,13 +135,39 @@ Useful `Target` options: `dtypes`, `tolerances` (per dtype `(atol, rtol)`),
 `params` (draws scalar arguments such as `eps`), `noncontiguous`,
 `check_determinism`, `mutates_inputs`, `max_numel`.
 
+## Coverage feedback under the CPU interpreter
+
+With `TRITON_INTERPRET=1`, kernel bodies run as ordinary Python, so the
+fuzzer traces them (`gpu_kernel_fuzz/coverage.py`). Each case yields
+features:
+
+- line-to-line transitions in `@triton.jit` kernels and in the project's host
+  code (the wrapper that picks block sizes and which kernel to launch), with
+  AFL-style hit-count buckets so loop trip counts 1, 2, 3, 4-7, ... differ;
+- for each `tl.load` / `tl.store` site, whether its mask was full, partial or
+  empty. Masks are array operations under the interpreter, not branches, so
+  line coverage alone cannot tell a full tile from a ragged tail tile.
+
+A passing case is kept in the corpus only if it adds a feature (dtype and
+layout count as features, since they change numerics but not the code path).
+Half of the new cases are mutations of corpus cases (a dim moved by one,
+doubled, halved or snapped to a power-of-two edge; dtype, layout, values or
+params changed). The report lists coverage per target and any `@triton.jit`
+function, defined next to a kernel that ran, that never ran. That is how we
+found that Liger's multi-block softmax (rows over 65,536) was never exercised.
+
+`--feedback` picks the mode: `auto` (default: `interpreter` on CPU,
+`input-class` elsewhere), `interpreter` or `input-class`. To compare the two:
+`python scripts/compare-feedback.py example-softmax:softmax_tail_bug liger-kernel:softmax`.
+
 ## Status and roadmap
 
 This is an MVP. Not yet done:
 
-- Device-side coverage feedback (for example via NVBit, as in NVIDIA's
-  [cuFuzz](https://github.com/NVlabs/cuFuzz)); today "coverage" means
-  dtype x layout x size-class buckets.
+- Device-side coverage feedback on real GPUs (for example via NVBit, as in
+  NVIDIA's [cuFuzz](https://github.com/NVlabs/cuFuzz)). On GPU runners,
+  "coverage" still means dtype x layout x size-class buckets; on CPU the
+  interpreter coverage below is used.
 - Per-case timeouts for hanging kernels.
 - Backward passes, and metamorphic checks for ops without a simple reference.
 - A hardware matrix (Ampere, Hopper, Blackwell).

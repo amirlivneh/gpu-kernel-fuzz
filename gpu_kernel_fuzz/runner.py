@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import random
 import time
 from collections import Counter
@@ -9,8 +10,9 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .case import Case
+from . import coverage as cov
 from .corpus import Corpus, coverage_key
-from .generate import sample_case
+from .generate import mutate_case, sample_case
 from .oracle import Verdict, check
 from .shrink import shrink
 from .spec import Target
@@ -50,6 +52,17 @@ class TargetResult:
     coverage: Counter = field(default_factory=Counter)
     # A few passing cases with new coverage keys, kept for sanitizer replay.
     passing_sample: list[Case] = field(default_factory=list)
+    # "interpreter" (code coverage under TRITON_INTERPRET) or "input-class".
+    feedback: str = "input-class"
+    # Fuzz cases run before the first finding (None: nothing found).
+    first_finding_case: Optional[int] = None
+    first_finding_seconds: Optional[float] = None
+    # Interpreter coverage reached by all cases run (corpus replay included).
+    interpreter_coverage: dict = field(default_factory=dict)
+    # @triton.jit kernels in the traced modules that no case launched.
+    unlaunched_kernels: list[str] = field(default_factory=list)
+    # (cases run, corpus size, distinct features) after each fuzz case.
+    history: list[tuple[int, int, int]] = field(default_factory=list)
 
 
 def fuzz_target(
@@ -61,9 +74,28 @@ def fuzz_target(
     max_findings: int = 10,
     corpus: Optional[Corpus] = None,
     log=print,
+    feedback: str = "auto",
+    mutate_fraction: float = 0.5,
 ) -> TargetResult:
+    """Fuzz one target.
+
+    feedback: "interpreter" keeps cases that add interpreter code coverage and
+    derives half of the new cases by mutating them; "input-class" keeps one
+    case per input class and only samples fresh cases; "auto" picks
+    "interpreter" when TRITON_INTERPRET=1, else "input-class".
+    """
+    if feedback == "auto":
+        feedback = "interpreter" if cov.interpreter_active() else "input-class"
+    if feedback not in ("interpreter", "input-class"):
+        raise ValueError(f"unknown feedback mode: {feedback}")
     rng = random.Random(f"{seed}:{target.name}")
-    result = TargetResult(target.name)
+    result = TargetResult(target.name, feedback=feedback)
+    # Trace whenever the interpreter runs, so both modes report coverage.
+    tracer = None
+    if cov.interpreter_active():
+        code = getattr(target.kernel, "__code__", None)
+        tracer = cov.CoverageTracer(roots=(os.path.dirname(code.co_filename),) if code else ())
+    seen: set = set()
     by_signature: dict[tuple, Finding] = {}
     by_kind_dtype: Counter = Counter()
     run = lambda t, c: check(t, c, device)  # noqa: E731
@@ -72,6 +104,9 @@ def fuzz_target(
 
     def record_failure(case: Case, verdict: Verdict, regression: bool) -> bool:
         """Shrink and store a failure. Returns True when the finding cap is hit."""
+        if result.first_finding_case is None:
+            result.first_finding_case = result.cases
+            result.first_finding_seconds = time.monotonic() - start
         key = (verdict.kind, case.dtype)
         by_kind_dtype[key] += 1
         # Shrink only the first few hits of each (kind, dtype), so one bug
@@ -103,7 +138,9 @@ def fuzz_target(
         if case.target != target.name:
             continue
         result.corpus_replayed += 1
-        verdict = run(target, case)
+        verdict = check(target, case, device, tracer)
+        seen.update(verdict.features)
+        corpus.features.update(verdict.features)
         if verdict.ok or verdict.kind == "invalid":
             continue
         if record_failure(case, verdict, regression=(reason == "coverage")):
@@ -114,16 +151,30 @@ def fuzz_target(
     while result.cases < iterations and len(result.findings) < max_findings:
         if seconds is not None and time.monotonic() - start > seconds:
             break
-        case = sample_case(target, rng)
+        parents = [c for c, r in corpus.cases() if r == "coverage" and c.target == target.name] if feedback == "interpreter" else []
+        if parents and rng.random() < mutate_fraction:
+            case = mutate_case(target, rng.choice(parents), rng)
+            result.coverage["mutated"] += 1
+        else:
+            case = sample_case(target, rng)
         result.cases += 1
         result.coverage[f"dtype={case.dtype}"] += 1
         result.coverage[f"layout={case.layout}"] += 1
-        verdict = run(target, case)
+        verdict = check(target, case, device, tracer)
+        seen.update(verdict.features)
+        result.history.append((result.cases, len(corpus.entries), len(seen)))
         if verdict.kind == "invalid":
             result.invalid += 1
             continue
         if verdict.ok:
-            if corpus.consider(case) and len(result.passing_sample) < 8:
+            if feedback == "interpreter":
+                # dtype and layout change numerics without changing the code
+                # path under the interpreter, so they count as features too.
+                features = set(verdict.features) | {("input", "dtype", case.dtype), ("input", "layout", case.layout)}
+                kept = corpus.consider_features(case, features)
+            else:
+                kept = corpus.consider(case)
+            if kept and len(result.passing_sample) < 8:
                 result.passing_sample.append(case)
             continue
         if verdict.kind == "exception":
@@ -138,6 +189,9 @@ def fuzz_target(
             break
 
     result.coverage["coverage_keys_total"] = len({coverage_key(c) for c, r in corpus.cases() if r == "coverage"})
+    if tracer is not None:
+        result.interpreter_coverage = cov.summarize(seen)
+        result.unlaunched_kernels = tracer.unlaunched_kernels()
     result.corpus_added = corpus.added
     corpus.save()
     result.seconds = time.monotonic() - start

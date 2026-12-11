@@ -82,3 +82,52 @@ def test_corpus_case_that_starts_failing_is_a_regression(example, tmp_path):
     finally:
         buggy.name = "softmax_tail_bug"
     assert result.findings and all(f.regression for f in result.findings)
+
+
+@pytest.mark.skipif(DEVICE != "cpu", reason="interpreter coverage needs TRITON_INTERPRET=1")
+def test_interpreter_coverage_sees_mask_patterns_and_kernel_lines(example):
+    from gpu_kernel_fuzz.coverage import CoverageTracer
+
+    target = example["softmax"]
+    tracer = CoverageTracer()
+    full = check(target, Case("softmax", {"M": 2, "N": 64}, "float32", "normal", "contiguous", seed=1), DEVICE, tracer)
+    ragged = check(target, Case("softmax", {"M": 2, "N": 63}, "float32", "normal", "contiguous", seed=1), DEVICE, tracer)
+    masks = lambda v: {(f[1], f[4]) for f in v.features if f[0] == "mask"}  # noqa: E731
+    assert masks(full) == {("load", "full"), ("store", "full")}
+    assert masks(ragged) == {("load", "partial"), ("store", "partial")}
+    assert any(f[0] == "arc" and f[1] == "kernel" for f in full.features)
+    # Only project code is traced: no Triton, torch or numpy frames.
+    assert all("site-packages/triton" not in f[2] and "site-packages/torch" not in f[2] for f in full.features)
+
+
+@pytest.mark.skipif(DEVICE != "cpu", reason="interpreter coverage needs TRITON_INTERPRET=1")
+def test_interpreter_feedback_keeps_a_small_corpus_with_the_same_coverage(example, tmp_path):
+    target = example["softmax"]
+    runs = {}
+    for mode in ("input-class", "interpreter"):
+        runs[mode] = fuzz_target(
+            target, DEVICE, iterations=40, seed=5, corpus=Corpus(tmp_path / mode, "ex", "softmax"), feedback=mode, log=lambda *_: None
+        )
+    assert runs["interpreter"].corpus_added < runs["input-class"].corpus_added
+    assert runs["interpreter"].interpreter_coverage["mask_patterns"] == 4
+    assert runs["interpreter"].coverage["mutated"] > 0
+    # Replaying the saved corpus rebuilds the coverage, so nothing is re-added.
+    again = fuzz_target(target, DEVICE, iterations=0, corpus=Corpus(tmp_path / "interpreter", "ex", "softmax"), feedback="interpreter", log=lambda *_: None)
+    assert again.corpus_replayed == runs["interpreter"].corpus_added
+    assert again.interpreter_coverage == runs["interpreter"].interpreter_coverage
+
+
+def test_mutate_case_stays_in_bounds(example):
+    import random
+
+    from gpu_kernel_fuzz.case import numel
+    from gpu_kernel_fuzz.generate import mutate_case
+
+    target = example["softmax"]
+    rng = random.Random(0)
+    base = Case("softmax", {"M": 48, "N": 2048}, "float32", "normal", "contiguous", seed=1)
+    for _ in range(300):
+        c = mutate_case(target, base, rng)
+        assert all(target.dims[k].min <= v <= target.dims[k].max for k, v in c.dims.items())
+        assert numel(target, c.dims) <= target.max_numel
+        base = c

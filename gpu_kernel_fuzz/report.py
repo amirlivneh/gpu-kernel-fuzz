@@ -30,6 +30,9 @@ def write_reports(
                 "error": r.error,
                 "seconds": round(r.seconds, 2),
                 "coverage": dict(r.coverage),
+                "feedback": r.feedback,
+                "interpreter_coverage": r.interpreter_coverage,
+                "unlaunched_kernels": r.unlaunched_kernels,
                 "findings": [
                     {**asdict(f), "case": asdict(f.case), "original": asdict(f.original)} for f in r.findings
                 ],
@@ -51,6 +54,21 @@ def write_reports(
             f"| `{r.target}` | {r.corpus_replayed} | {r.cases} | {r.corpus_added} | {len(r.findings)} | {r.seconds:.1f} |"
         )
     lines.append("")
+    covered = [r for r in results if r.interpreter_coverage]
+    if covered:
+        lines += [
+            "Interpreter coverage (all cases run, corpus replay included):",
+            "",
+            "| Target | Feedback | Kernel lines | Host lines | Mask patterns | Features | Kernels never launched |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for r in covered:
+            c = r.interpreter_coverage
+            never = ", ".join(f"`{k}`" for k in r.unlaunched_kernels) or "none"
+            lines.append(
+                f"| `{r.target}` | {r.feedback} | {c['kernel_lines']} | {c['host_lines']} | {c['mask_patterns']} | {c['features']} | {never} |"
+            )
+        lines.append("")
     for r in results:
         if r.error:
             lines += [f"## {r.target}: setup error", "", "```", r.error, "```", ""]

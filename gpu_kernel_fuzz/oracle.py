@@ -21,6 +21,9 @@ class Verdict:
     kind: str = "pass"  # pass | invalid | exception | shape | nan_mismatch | numeric | input_mutated | nondeterministic
     detail: str = ""
     stats: dict[str, Any] = field(default_factory=dict)
+    # Interpreter coverage features of the first kernel run (see coverage.py);
+    # empty when not traced.
+    features: frozenset = frozenset()
 
 
 def _as_tuple(out: Any) -> tuple[torch.Tensor, ...]:
@@ -76,29 +79,40 @@ def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float) -> O
     return None
 
 
-def check(target: Target, case: Case, device: str) -> Verdict:
+def check(target: Target, case: Case, device: str, tracer=None) -> Verdict:
+    verdict, features = _check(target, case, device, tracer)
+    verdict.features = frozenset(features)
+    return verdict
+
+
+def _check(target: Target, case: Case, device: str, tracer) -> tuple[Verdict, set]:
     inputs = build_inputs(target, case, device)
     ref_inputs = {k: v.detach().to("cpu", torch.float64) if v.dtype.is_floating_point else v.cpu() for k, v in inputs.items()}
 
     # Reference first: if the reference rejects the input, the case is invalid,
     # not a kernel bug.
+    features: set = set()
     try:
         refs = _as_tuple(target.reference(**ref_inputs, **case.params))
     except Exception as exc:  # noqa: BLE001
-        return Verdict(True, "invalid", f"reference rejected input: {exc!r}")
+        return Verdict(True, "invalid", f"reference rejected input: {exc!r}"), features
 
     try:
-        outs = _as_tuple(target.kernel(**inputs, **case.params))
+        if tracer is not None:
+            with tracer.collect() as features:
+                outs = _as_tuple(target.kernel(**inputs, **case.params))
+        else:
+            outs = _as_tuple(target.kernel(**inputs, **case.params))
         _sync(device)
     except Exception as exc:  # noqa: BLE001
         # Loudly refusing a non-contiguous input is a documented limitation,
         # not a bug. Silently wrong answers on such inputs are still caught.
         if case.layout == "padded" and _LAYOUT_REJECTION.search(str(exc)):
-            return Verdict(True, "invalid", f"kernel rejects non-contiguous input: {exc}")
-        return Verdict(False, "exception", traceback.format_exc(limit=6))
+            return Verdict(True, "invalid", f"kernel rejects non-contiguous input: {exc}"), features
+        return Verdict(False, "exception", traceback.format_exc(limit=6)), features
 
     if len(outs) != len(refs):
-        return Verdict(False, "shape", f"kernel returned {len(outs)} tensors, reference {len(refs)}")
+        return Verdict(False, "shape", f"kernel returned {len(outs)} tensors, reference {len(refs)}"), features
 
     atol, rtol = target.tolerance(case.torch_dtype)
     for i, (out, ref) in enumerate(zip(outs, refs)):
@@ -106,13 +120,13 @@ def check(target: Target, case: Case, device: str) -> Verdict:
         if failure:
             if len(outs) > 1:
                 failure.detail = f"output {i}: {failure.detail}"
-            return failure
+            return failure, features
 
     if not target.mutates_inputs:
         pristine = build_inputs(target, case, device)
         for name, tensor in inputs.items():
             if not _bitwise_equal(tensor, pristine[name]):
-                return Verdict(False, "input_mutated", f"kernel modified its input '{name}' in place")
+                return Verdict(False, "input_mutated", f"kernel modified its input '{name}' in place"), features
 
     if target.check_determinism:
         # Rebuild rather than clone: clone() would make padded inputs contiguous.
@@ -121,9 +135,9 @@ def check(target: Target, case: Case, device: str) -> Verdict:
             outs2 = _as_tuple(target.kernel(**rerun_inputs, **case.params))
             _sync(device)
         except Exception:  # noqa: BLE001
-            return Verdict(False, "exception", "second run raised:\n" + traceback.format_exc(limit=6))
+            return Verdict(False, "exception", "second run raised:\n" + traceback.format_exc(limit=6)), features
         for i, (a, b) in enumerate(zip(outs, outs2)):
             if not _bitwise_equal(a, b):
-                return Verdict(False, "nondeterministic", f"output {i} differs between two runs on identical input")
+                return Verdict(False, "nondeterministic", f"output {i} differs between two runs on identical input"), features
 
-    return Verdict(True)
+    return Verdict(True), features

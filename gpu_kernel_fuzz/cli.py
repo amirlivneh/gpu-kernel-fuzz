@@ -88,11 +88,21 @@ def cmd_run(args) -> int:
     results = []
     for t in targets:
         corpus = Corpus(Path(args.corpus) if args.corpus else None, project.name, t.name)
-        r = fuzz_target(t, device, iterations=args.iterations, seconds=args.seconds, seed=args.seed, corpus=corpus)
+        r = fuzz_target(
+            t, device, iterations=args.iterations, seconds=args.seconds, seed=args.seed, corpus=corpus, feedback=args.feedback
+        )
         print(
             f"  {t.name}: replayed {r.corpus_replayed} corpus case(s), fuzzed {r.cases}, "
             f"+{r.corpus_added} corpus, {len(r.findings)} finding(s), {r.seconds:.1f}s"
         )
+        if r.interpreter_coverage:
+            c = r.interpreter_coverage
+            print(
+                f"    {r.feedback} feedback; coverage: {c['kernel_lines']} kernel lines, {c['host_lines']} host lines, "
+                f"{c['mask_patterns']} mask patterns"
+            )
+            if r.unlaunched_kernels:
+                print(f"    never launched: {', '.join(r.unlaunched_kernels)}")
         results.append(r)
 
     if args.sanitize:
@@ -160,6 +170,12 @@ def main(argv=None) -> int:
     p_run.add_argument("--corpus", default=None, help="corpus directory to replay first and grow (e.g. ./corpus)")
     p_run.add_argument("--upstream-commit", default="", help="upstream commit under test, recorded in the report")
     p_run.add_argument("--allow-skip", action="store_true", help="exit 0 instead of 2 when the project needs a GPU and none is present")
+    p_run.add_argument(
+        "--feedback",
+        choices=("auto", "interpreter", "input-class"),
+        default="auto",
+        help="corpus feedback: interpreter code coverage (CPU only) or input class; auto picks interpreter on CPU",
+    )
     p_run.add_argument("--sanitize", action="store_true", help="replay findings and sampled passing cases under compute-sanitizer")
     p_run.set_defaults(func=cmd_run)
 

@@ -1,17 +1,25 @@
 """Persistent corpus: interesting cases kept between runs.
 
-A case is kept when it reaches a coverage class no earlier case reached
-(dtype x layout x value distribution x per-dim size class), or when it is a
-minimized finding. Every run replays the whole corpus before fuzzing, so a
+A case is kept when it is a minimized finding, or when it adds coverage:
+
+- Under Triton's CPU interpreter ("interpreter" feedback), coverage is what
+  the kernel and its host wrapper actually executed: line transitions with
+  loop hit counts, and full/partial/empty mask patterns per load/store site
+  (see coverage.py). A passing case is kept if it shows a feature no earlier
+  case showed. Features are not stored; replaying the corpus rebuilds them.
+- Elsewhere ("input-class" feedback, e.g. on a GPU), coverage is the input
+  class: dtype x layout x value distribution x per-dim size class.
+ Every run replays the whole corpus before fuzzing, so a
 case that passed yesterday and fails today is reported as a regression in
 the upstream commit under test.
 
 Layout: <corpus_dir>/<project>/<target>.jsonl, one JSON object per line:
-{"case": {...}, "reason": "coverage" | "finding", "key": "..."}
+{"case": {...}, "reason": "coverage" | "finding", "key": "...", "new_features": N}
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import asdict
 from pathlib import Path
@@ -41,6 +49,8 @@ class Corpus:
         self.entries: list[dict] = []
         self.keys: set[str] = set()
         self.added = 0
+        # Union of interpreter coverage features seen so far.
+        self.features: set = set()
         if self.path and self.path.exists():
             for line in self.path.read_text().splitlines():
                 if not line.strip():
@@ -61,6 +71,21 @@ class Corpus:
         if key in self.keys or len(self.entries) >= self.max_entries:
             return False
         self.entries.append({"case": asdict(case), "reason": reason, "key": key})
+        self.keys.add(key)
+        self.added += 1
+        return True
+
+    def consider_features(self, case: Case, features) -> bool:
+        """Keep a passing case if it shows interpreter coverage not seen before."""
+        new = set(features) - self.features
+        self.features.update(features)
+        if not new or len(self.entries) >= self.max_entries:
+            return False
+        digest = hashlib.sha1(repr(sorted(map(repr, new))).encode()).hexdigest()[:16]
+        key = f"interpreter|{digest}"
+        if key in self.keys:
+            return False
+        self.entries.append({"case": asdict(case), "reason": "coverage", "key": key, "new_features": len(new)})
         self.keys.add(key)
         self.added += 1
         return True

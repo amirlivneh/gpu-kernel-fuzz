@@ -43,3 +43,64 @@ def sample_case(target: Target, rng: random.Random) -> Case:
         seed=rng.getrandbits(31),
         params=target.params(rng) if target.params else {},
     )
+
+
+def _fit(target: Target, dims: dict[str, int], keep: str | None = None) -> dict[str, int]:
+    """Halve dims (the mutated one last) until the case fits the element budget."""
+    while numel(target, dims) > target.max_numel:
+        order = sorted(dims, key=lambda k: (k == keep, -dims[k]))
+        name = next((k for k in order if dims[k] > target.dims[k].min), None)
+        if name is None:
+            break
+        dims[name] = max(target.dims[name].min, dims[name] // 2)
+    return dims
+
+
+def _mutate_dim(value: int, dim: Dim, rng: random.Random) -> int:
+    """A size near `value`: one step, a doubling/halving, or a nearby block edge."""
+    p = 1
+    while p < value:
+        p *= 2
+    options = (
+        value - 1,
+        value + 1,
+        value * 2,
+        value // 2,
+        p,
+        p + 1,
+        p * 2 - 1,
+        max(1, p // 2) + 1,
+        rng.choice(dim.hints) + rng.choice((-1, 0, 1)),
+    )
+    new = rng.choice(options) if rng.random() < 0.9 else sample_dim(dim, rng)
+    return max(dim.min, min(dim.max, new))
+
+
+def mutate_case(target: Target, base: Case, rng: random.Random) -> Case:
+    """A new case derived from a corpus case by one or two small changes."""
+    dims = dict(base.dims)
+    dtype, values, layout = base.dtype, base.values, base.layout
+    params = dict(base.params)
+    mutated_dim = None
+    for _ in range(rng.choice((1, 1, 2))):
+        roll = rng.random()
+        if roll < 0.6 and dims:
+            mutated_dim = rng.choice(sorted(dims))
+            dims[mutated_dim] = _mutate_dim(dims[mutated_dim], target.dims[mutated_dim], rng)
+        elif roll < 0.7:
+            dtype = dtype_name(rng.choice(target.dtypes))
+        elif roll < 0.8 and target.noncontiguous:
+            layout = "padded" if layout == "contiguous" else "contiguous"
+        elif roll < 0.9:
+            values = rng.choice(target.values)
+        elif target.params:
+            params = target.params(rng)
+    return Case(
+        target=target.name,
+        dims=_fit(target, dims, keep=mutated_dim),
+        dtype=dtype,
+        values=values,
+        layout=layout,
+        seed=rng.getrandbits(31),
+        params=params,
+    )

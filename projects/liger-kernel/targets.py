@@ -22,6 +22,10 @@ GPU = {"requires_gpu": True}
 
 ROWS = Dim(min=1, max=64, hints=(1, 8, 16, 32, 64))
 HIDDEN = Dim(min=1, max=8192)
+# Liger's softmax switches to a multi-block kernel above 65536 columns
+# (MAX_FUSED_SIZE); interpreter coverage showed that kernel never ran with
+# HIDDEN alone.
+SOFTMAX_COLS = Dim(min=1, max=262144, hints=(16, 64, 256, 1024, 4096, 8192, 65536, 131072, 196608))
 
 
 def _eps(rng):
@@ -88,5 +92,5 @@ TARGETS = [
     ),
     Target("swiglu", swiglu, swiglu_ref, [Tensor("a", ROW_N), Tensor("b", ROW_N)], DIMS, **GPU),
     Target("geglu", geglu, geglu_ref, [Tensor("a", ROW_N), Tensor("b", ROW_N)], DIMS, **GPU),
-    Target("softmax", softmax, softmax_ref, [Tensor("x", ROW_N)], DIMS),
+    Target("softmax", softmax, softmax_ref, [Tensor("x", ROW_N)], {"M": ROWS, "N": SOFTMAX_COLS}),
 ]
