@@ -49,7 +49,12 @@ def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float) -> O
     if tuple(out.shape) != tuple(ref.shape):
         return Verdict(False, "shape", f"got shape {tuple(out.shape)}, expected {tuple(ref.shape)}")
     o = out.detach().to("cpu", torch.float64)
-    r = ref.detach().to("cpu", torch.float64)
+    r = ref.detach().to("cpu")
+    if out.dtype.is_floating_point and r.dtype.is_floating_point:
+        # Round the exact answer to the output dtype first: a result too large
+        # for float16 is correctly returned as inf, not a NaN/inf mismatch.
+        r = r.to(out.dtype)
+    r = r.to(torch.float64)
     nan_o, nan_r = torch.isnan(o), torch.isnan(r)
     inf_o, inf_r = torch.isinf(o), torch.isinf(r)
     if not torch.equal(nan_o, nan_r) or not torch.equal(inf_o, inf_r):

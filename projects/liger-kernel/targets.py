@@ -16,10 +16,6 @@ from liger_kernel.transformers.functional import (
 
 from gpu_kernel_fuzz import Dim, Target, Tensor
 
-# These kernels use Triton features the CPU interpreter does not support
-# (first CI run: InterpreterError in rms_norm, layer_norm, swiglu, geglu).
-GPU = {"requires_gpu": True}
-
 ROWS = Dim(min=1, max=64, hints=(1, 8, 16, 32, 64))
 HIDDEN = Dim(min=1, max=8192)
 # Liger's softmax switches to a multi-block kernel above 65536 columns
@@ -80,7 +76,7 @@ DIMS = {"M": ROWS, "N": HIDDEN}
 ROW_N = ("M", "N")
 
 TARGETS = [
-    Target("rms_norm", rms_norm, rms_norm_ref, [Tensor("X", ROW_N), Tensor("W", ("N",))], DIMS, params=_eps, **GPU),
+    Target("rms_norm", rms_norm, rms_norm_ref, [Tensor("X", ROW_N), Tensor("W", ("N",))], DIMS, params=_eps),
     Target(
         "layer_norm",
         layer_norm,
@@ -88,9 +84,17 @@ TARGETS = [
         [Tensor("X", ROW_N), Tensor("W", ("N",)), Tensor("B", ("N",))],
         DIMS,
         params=_eps,
-        **GPU,
     ),
-    Target("swiglu", swiglu, swiglu_ref, [Tensor("a", ROW_N), Tensor("b", ROW_N)], DIMS, **GPU),
-    Target("geglu", geglu, geglu_ref, [Tensor("a", ROW_N), Tensor("b", ROW_N)], DIMS, **GPU),
+    Target("swiglu", swiglu, swiglu_ref, [Tensor("a", ROW_N), Tensor("b", ROW_N)], DIMS),
+    Target(
+        "geglu",
+        geglu,
+        geglu_ref,
+        [Tensor("a", ROW_N), Tensor("b", ROW_N)],
+        DIMS,
+        # 0.5 * a * (1 + tanh(...)) cancels for negative a, so any float32
+        # tanh-GELU (PyTorch's included) is off by ~1e-5 absolute there.
+        tolerances={torch.float32: (1e-4, 1e-4)},
+    ),
     Target("softmax", softmax, softmax_ref, [Tensor("x", ROW_N)], {"M": ROWS, "N": SOFTMAX_COLS}),
 ]

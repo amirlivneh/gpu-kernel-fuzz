@@ -38,6 +38,11 @@ def load_project(path: str | Path) -> Project:
     spec = importlib.util.spec_from_file_location(mod_name, module_file)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {module_file}")
+    # Under TRITON_INTERPRET=1, fill interpreter gaps before the project
+    # imports Triton kernels (some bind libdevice functions at import time).
+    from .interpreter_compat import install as install_interpreter_compat
+
+    install_interpreter_compat()
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
     spec.loader.exec_module(module)

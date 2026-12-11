@@ -131,3 +131,9 @@ def test_mutate_case_stays_in_bounds(example):
         assert all(target.dims[k].min <= v <= target.dims[k].max for k, v in c.dims.items())
         assert numel(target, c.dims) <= target.max_numel
         base = c
+
+
+def test_overflow_to_inf_in_output_dtype_is_not_a_mismatch():
+    ref = torch.tensor([70000.0, 1.0], dtype=torch.float64)
+    out = torch.tensor([float("inf"), 1.0], dtype=torch.float16)
+    assert compare(out, ref, 1e-3, 1e-3) is None
