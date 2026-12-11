@@ -34,7 +34,7 @@ values) until no smaller case fails the same way, and comes with a one-line
 
 | Project | Upstream | Targets | Runs on CPU runner |
 |---|---|---|---|
-| `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) `main` | rms_norm, layer_norm, swiglu, geglu, softmax | softmax only |
+| `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) `main` | rms_norm, layer_norm, swiglu, geglu, softmax | yes |
 | `flash-linear-attention` | [fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention) `main` | l2norm, rms_norm, logsumexp | logsumexp only |
 | `flaggems` | [FlagOpen/FlagGems](https://github.com/FlagOpen/FlagGems) `master` | softmax, log_softmax, cumsum, rms_norm | GPU only |
 | `example-softmax` | (in this repo) | a correct Triton softmax and two seeded bugs | yes |
@@ -73,6 +73,15 @@ GitHub's standard runners have no GPU. Without one, Triton kernels run on
 CPU through Triton's interpreter (`TRITON_INTERPRET=1`). That still finds
 masking, stride and indexing bugs, but not hardware-specific bugs, and the
 sanitizer step is skipped.
+
+The interpreter has gaps that make correct kernels crash or return garbage on
+CPU (checked on Triton 3.2 through 3.9): `triton.language.extra.libdevice`
+functions return `None`, Python float arguments are not turned into fp32
+scalars, and bfloat16 arithmetic, comparisons and reductions operate on the
+raw 16-bit patterns. `gpu_kernel_fuzz/interpreter_compat.py` patches these in
+the fuzzer's process before a project is loaded. libdevice functions are
+computed with PyTorch, so the GPU's lower-accuracy `fast_*` variants are not
+modeled.
 
 To fuzz on real GPUs, set the repository variable `GPU_RUNNER` to the label
 of a GPU runner: a GitHub GPU larger runner (Team or Enterprise Cloud plans)

@@ -82,3 +82,9 @@ def test_corpus_case_that_starts_failing_is_a_regression(example, tmp_path):
     finally:
         buggy.name = "softmax_tail_bug"
     assert result.findings and all(f.regression for f in result.findings)
+
+
+def test_overflow_to_inf_in_output_dtype_is_not_a_mismatch():
+    ref = torch.tensor([70000.0, 1.0], dtype=torch.float64)
+    out = torch.tensor([float("inf"), 1.0], dtype=torch.float16)
+    assert compare(out, ref, 1e-3, 1e-3) is None
