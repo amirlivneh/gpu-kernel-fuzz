@@ -1,4 +1,4 @@
-"""Liger-Kernel (https://github.com/linkedin/Liger-Kernel) forward kernels.
+"""Liger-Kernel (https://github.com/linkedin/Liger-Kernel) kernels, forward and backward.
 
 Each target calls the public functional API and compares it against a
 float64 PyTorch reference built from the textbook definition.
@@ -76,7 +76,7 @@ DIMS = {"M": ROWS, "N": HIDDEN}
 ROW_N = ("M", "N")
 
 TARGETS = [
-    Target("rms_norm", rms_norm, rms_norm_ref, [Tensor("X", ROW_N), Tensor("W", ("N",))], DIMS, params=_eps),
+    Target("rms_norm", rms_norm, rms_norm_ref, [Tensor("X", ROW_N), Tensor("W", ("N",))], DIMS, params=_eps, backward=True),
     Target(
         "layer_norm",
         layer_norm,
@@ -84,8 +84,9 @@ TARGETS = [
         [Tensor("X", ROW_N), Tensor("W", ("N",)), Tensor("B", ("N",))],
         DIMS,
         params=_eps,
+        backward=True,
     ),
-    Target("swiglu", swiglu, swiglu_ref, [Tensor("a", ROW_N), Tensor("b", ROW_N)], DIMS),
+    Target("swiglu", swiglu, swiglu_ref, [Tensor("a", ROW_N), Tensor("b", ROW_N)], DIMS, backward=True),
     Target(
         "geglu",
         geglu,
@@ -95,6 +96,7 @@ TARGETS = [
         # 0.5 * a * (1 + tanh(...)) cancels for negative a, so any float32
         # tanh-GELU (PyTorch's included) is off by ~1e-5 absolute there.
         tolerances={torch.float32: (1e-4, 1e-4)},
+        backward=True,
     ),
-    Target("softmax", softmax, softmax_ref, [Tensor("x", ROW_N)], {"M": ROWS, "N": SOFTMAX_COLS}),
+    Target("softmax", softmax, softmax_ref, [Tensor("x", ROW_N)], {"M": ROWS, "N": SOFTMAX_COLS}, backward=True),
 ]

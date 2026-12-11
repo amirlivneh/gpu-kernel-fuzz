@@ -25,5 +25,5 @@ jobs:
           pip install -e ".[dev]"
       - name: Unit tests (seeded-bug kernels must be caught, correct kernel must pass)
         run: pytest -q
-      - name: Fuzz the correct example kernel
-        run: gpu-kernel-fuzz run projects/example-softmax --target softmax --iterations 100 --device cpu
+      - name: Fuzz the correct example kernel, forward and backward
+        run: gpu-kernel-fuzz run projects/example-softmax --target softmax --target softmax-backward --iterations 100 --device cpu

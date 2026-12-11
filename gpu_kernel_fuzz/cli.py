@@ -84,12 +84,16 @@ def cmd_run(args) -> int:
         print("no matching targets", file=sys.stderr)
         return 2
 
-    print(f"fuzzing {project.name} on {device}: {len(targets)} target(s), seed {args.seed}")
+    seconds = args.seconds
+    if args.total_seconds is not None:
+        # Split one budget over the targets that run on this device.
+        seconds = args.total_seconds / len(targets)
+    print(f"fuzzing {project.name} on {device}: {len(targets)} target(s), seed {args.seed}" + (f", {seconds:.0f}s per target" if seconds else ""))
     results = []
     for t in targets:
         corpus = Corpus(Path(args.corpus) if args.corpus else None, project.name, t.name)
         r = fuzz_target(
-            t, device, iterations=args.iterations, seconds=args.seconds, seed=args.seed, corpus=corpus, feedback=args.feedback
+            t, device, iterations=args.iterations, seconds=seconds, seed=args.seed, corpus=corpus, feedback=args.feedback
         )
         print(
             f"  {t.name}: replayed {r.corpus_replayed} corpus case(s), fuzzed {r.cases}, "
@@ -165,6 +169,7 @@ def main(argv=None) -> int:
     p_run.add_argument("--target", action="append", help="only this target (repeatable)")
     p_run.add_argument("--iterations", type=int, default=200, help="cases per target (default 200)")
     p_run.add_argument("--seconds", type=float, default=None, help="time budget per target")
+    p_run.add_argument("--total-seconds", type=float, default=None, help="time budget for the whole project, split evenly over its targets (overrides --seconds)")
     p_run.add_argument("--seed", type=int, default=0)
     p_run.add_argument("--out", default="out", help="report directory (default ./out)")
     p_run.add_argument("--corpus", default=None, help="corpus directory to replay first and grow (e.g. ./corpus)")

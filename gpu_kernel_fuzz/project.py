@@ -9,7 +9,7 @@ from pathlib import Path
 
 import yaml
 
-from .spec import Target
+from .spec import Target, with_backward_targets
 
 
 @dataclass
@@ -46,7 +46,7 @@ def load_project(path: str | Path) -> Project:
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
     spec.loader.exec_module(module)
-    targets = list(getattr(module, "TARGETS"))
+    targets = with_backward_targets(list(getattr(module, "TARGETS")))
     return Project(
         name=meta.get("name", path.name),
         path=path,

@@ -137,3 +137,76 @@ def test_overflow_to_inf_in_output_dtype_is_not_a_mismatch():
     ref = torch.tensor([70000.0, 1.0], dtype=torch.float64)
     out = torch.tensor([float("inf"), 1.0], dtype=torch.float16)
     assert compare(out, ref, 1e-3, 1e-3) is None
+
+
+# --- Backward passes ---------------------------------------------------------
+def test_backward_targets_are_derived_from_declared_ones(example):
+    assert "softmax-backward" in example and "softmax_grad_tail_bug-backward" in example
+    assert "softmax_tail_bug-backward" not in example
+    assert example["softmax-backward"].mode == "backward"
+
+
+def test_correct_backward_has_no_findings(example):
+    result = fuzz_target(example["softmax-backward"], DEVICE, iterations=30, seed=1, log=lambda *_: None)
+    assert result.findings == [] and result.error is None
+    # The backward kernel ran, so it is not reported as never launched.
+    assert not any("_softmax_backward_kernel" in k for k in result.unlaunched_kernels)
+
+
+def test_backward_only_bug_is_found_and_minimized(example):
+    forward = fuzz_target(example["softmax_grad_tail_bug"], DEVICE, iterations=30, seed=1, log=lambda *_: None)
+    assert forward.findings == [], "the forward is correct"
+    result = fuzz_target(example["softmax_grad_tail_bug-backward"], DEVICE, iterations=60, seed=1, log=lambda *_: None)
+    assert result.findings, "backward tail bug not found"
+    f = result.findings[0]
+    assert f.kind == "numeric" and "grad of 'x'" in f.detail
+    n = f.case.dims["N"]
+    assert n & (n - 1) != 0 and f.case.dims["M"] == 1 and n <= 3, f"not minimized: {f.case.dims}"
+
+
+def _torch_target(name, fn, **kw):
+    from gpu_kernel_fuzz import Dim, Target, Tensor, backward_target
+
+    t = Target(name, fn, lambda x, w: x * w, [Tensor("x", ("M", "N")), Tensor("w", ("N",))], {"M": Dim(1, 8), "N": Dim(1, 16)}, **kw)
+    return backward_target(t)
+
+
+class _ScaleInPlace(torch.autograd.Function):
+    """x * w whose backward overwrites its saved inputs and the upstream grad."""
+
+    @staticmethod
+    def forward(ctx, x, w):
+        ctx.save_for_backward(x, w)
+        return x * w
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, w = ctx.saved_tensors
+        dw = (dy * x).sum(0)
+        x.copy_(dy * w)  # gradient written into the input's storage
+        return x, dw
+
+
+class _ScaleGradInPlace(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w):
+        ctx.save_for_backward(x, w)
+        return x * w
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, w = ctx.saved_tensors
+        dw = (dy * x).sum(0)
+        return dy.mul_(w), dw  # gradient written into the upstream grad
+
+
+def test_backward_checks_grads_mutation_and_weight_grads():
+    case = Case("t-backward", {"M": 3, "N": 5}, "float32", "normal", "padded", seed=11)
+    ok = _torch_target("t", lambda x, w: x * w)
+    assert check(ok, case, "cpu").ok
+    wrong = _torch_target("t", lambda x, w: x * w.detach() + w.sum() * 0)  # no grad for w
+    v = check(wrong, case, "cpu")
+    assert v.kind == "numeric" and "grad of 'w'" in v.detail
+    assert check(_torch_target("t", _ScaleInPlace.apply), case, "cpu").kind == "input_mutated"
+    assert check(_torch_target("t", _ScaleGradInPlace.apply), case, "cpu").kind == "grad_output_mutated"
+    assert check(_torch_target("t", _ScaleGradInPlace.apply, mutates_grad_output=True), case, "cpu").ok

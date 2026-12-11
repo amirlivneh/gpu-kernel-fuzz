@@ -11,6 +11,12 @@ on:
       seconds_per_target:
         description: Fuzzing time per target, in seconds
         default: "300"
+      seconds_per_project:
+        description: Optional fuzzing time per project, split over its targets (overrides seconds_per_target), e.g. 7200 for a 2-hour run
+        default: ""
+      timeout_minutes:
+        description: Job timeout in minutes (GitHub-hosted runners allow up to 360)
+        default: "120"
 
 permissions:
   contents: read
@@ -27,7 +33,7 @@ jobs:
     # GPU larger runner or a self-hosted machine) to fuzz on real hardware.
     # Without it, kernels run on CPU through Triton's interpreter.
     runs-on: ${{ vars.GPU_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 120
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || '120') }}
     strategy:
       fail-fast: false
       matrix:
@@ -88,6 +94,7 @@ jobs:
             --corpus corpus \
             --out out/${{ matrix.project }} \
             --seconds "${{ inputs.seconds_per_target || '300' }}" \
+            ${{ inputs.seconds_per_project && format('--total-seconds {0}', inputs.seconds_per_project) || '' }} \
             --iterations 1000000 \
             --seed ${{ github.run_number }} \
             --upstream-commit ${{ steps.upstream.outputs.commit }} \

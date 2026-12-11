@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
 
 import torch
@@ -13,6 +13,17 @@ DEFAULT_TOLERANCES: dict[torch.dtype, tuple[float, float]] = {
     torch.float32: (1e-5, 1e-4),
     torch.float16: (1e-3, 1e-2),
     torch.bfloat16: (1e-2, 2e-2),
+}
+
+# Default (atol, rtol) for gradients. Backward passes chain more rounding
+# steps and reduce over rows (weight grads), so they get looser bounds, and
+# atol is scaled by the largest magnitude of the upstream and expected
+# gradients (see oracle._check_backward), because summed terms cancel.
+DEFAULT_GRAD_TOLERANCES: dict[torch.dtype, tuple[float, float]] = {
+    torch.float64: (1e-9, 1e-9),
+    torch.float32: (1e-5, 1e-4),
+    torch.float16: (2e-3, 1e-2),
+    torch.bfloat16: (2e-2, 2e-2),
 }
 
 # Value distributions the generator knows how to produce.
@@ -78,8 +89,52 @@ class Target:
     # are skipped (not failed) on CPU runners.
     requires_gpu: bool = False
     description: str = ""
+    # Also fuzz the backward pass: load_project adds a "<name>-backward"
+    # target that runs autograd through the kernel with a random upstream
+    # gradient and compares the input gradients against float64 autograd
+    # through `reference`.
+    backward: bool = False
+    # Inputs to differentiate (default: every floating-point input).
+    grad_inputs: Optional[tuple[str, ...]] = None
+    # Per-dtype (atol, rtol) for gradients; see DEFAULT_GRAD_TOLERANCES.
+    grad_tolerances: dict[torch.dtype, tuple[float, float]] = field(default_factory=dict)
+    # Set when the backward is documented to overwrite the upstream gradient
+    # buffer (some kernels reuse it to save memory).
+    mutates_grad_output: bool = False
+    # "forward", or "backward" for targets made by backward_target().
+    mode: str = "forward"
 
     def tolerance(self, dtype: torch.dtype) -> tuple[float, float]:
+        if self.mode == "backward":
+            if dtype in self.grad_tolerances:
+                return self.grad_tolerances[dtype]
+            return DEFAULT_GRAD_TOLERANCES.get(dtype, (1e-5, 1e-4))
         if dtype in self.tolerances:
             return self.tolerances[dtype]
         return DEFAULT_TOLERANCES.get(dtype, (1e-5, 1e-4))
+
+    def differentiable_inputs(self) -> list[str]:
+        if self.grad_inputs is not None:
+            return list(self.grad_inputs)
+        return [t.name for t in self.inputs if t.dtype is None or t.dtype.is_floating_point]
+
+
+def backward_target(target: Target) -> Target:
+    """The backward-pass target derived from a forward target."""
+    return replace(
+        target,
+        name=f"{target.name}-backward",
+        mode="backward",
+        backward=False,
+        description=(target.description + " (backward)").strip(),
+    )
+
+
+def with_backward_targets(targets: list[Target]) -> list[Target]:
+    """Each target, followed by its backward target when it declares one."""
+    out: list[Target] = []
+    for t in targets:
+        out.append(t)
+        if t.backward and t.mode == "forward":
+            out.append(backward_target(t))
+    return out

@@ -46,11 +46,13 @@ def logsumexp_ref(x):
     return torch.logsumexp(x, dim=-1)
 
 
+# l2norm and rms_norm also fuzz their backward ("-backward" targets) once a
+# GPU runner is set. logsumexp_fwd is a forward-only helper (no autograd).
 # l2norm and rms_norm go through fla's input guard and autotuner, which need
 # an active GPU driver (first CI run: "0 active drivers"). logsumexp_fwd runs
 # under the CPU interpreter.
 TARGETS = [
-    Target("l2norm", l2_norm, l2_norm_ref, [Tensor("x", ROW_N)], DIMS, params=_eps, requires_gpu=True),
+    Target("l2norm", l2_norm, l2_norm_ref, [Tensor("x", ROW_N)], DIMS, params=_eps, requires_gpu=True, backward=True),
     Target(
         "rms_norm",
         rms_norm,
@@ -59,6 +61,7 @@ TARGETS = [
         DIMS,
         params=_eps,
         requires_gpu=True,
+        backward=True,
     ),
     # logsumexp_fwd always returns float32, so compare at float32 tolerance.
     Target(

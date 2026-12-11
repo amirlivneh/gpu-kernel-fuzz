@@ -24,7 +24,30 @@ commit.
 | sizes at block edges (`2^k - 1`, `2^k + 1`, primes, 1) | tail-masking and tiling bugs |
 | input left unchanged | accidental in-place writes |
 | two runs bitwise identical | nondeterministic reductions, races |
+| backward pass vs float64 autograd (targets with `backward=True`) | wrong gradients, overflow in fused backward math, backward kernels that overwrite inputs or the upstream gradient |
 | Compute Sanitizer replay (`--sanitize`, GPU only) | out-of-bounds and misaligned access, shared-memory races, uninitialized reads |
+
+### Backward passes
+
+A target declared with `backward=True` gets a second target,
+`<name>-backward`. Each case runs the kernel with autograd on its
+floating-point inputs (or `grad_inputs`), feeds a random upstream gradient
+drawn from the case's seed and value distribution (rounded to the output
+dtype), and compares every input gradient, weights included, against
+float64 autograd through the target's `reference` on the same values. It
+also checks the NaN/inf pattern, that neither the inputs nor the upstream
+gradient were overwritten (`mutates_grad_output=True` allows the latter),
+and that two runs give bitwise-identical gradients.
+
+Gradients get their own tolerances (`grad_tolerances`, default
+`DEFAULT_GRAD_TOLERANCES`) with atol scaled by the largest upstream or
+expected gradient magnitude, because gradient elements are sums that cancel.
+A gradient that misses those bounds still passes if its error is at most 2x
+that of PyTorch's own autograd through the reference in the case dtype:
+backward kernels inherit the rounding of the low-precision activations they
+save, and that is not a bug. Shrinking, the corpus and interpreter coverage
+treat backward targets like any other target, so their backward kernels show
+up in coverage and drop off the "never launched" list.
 
 Each finding is shrunk (fewer rows, shorter rows, contiguous layout, plainer
 values) until no smaller case fails the same way, and comes with a one-line
@@ -48,7 +71,10 @@ project it:
 2. Installs the project at that commit.
 3. Replays the saved corpus. A corpus case that passed before and fails now
    is reported as a **regression** in that commit.
-4. Fuzzes new cases for a fixed time per target (default 300 s).
+4. Fuzzes new cases for a fixed time per target (default 300 s), backward
+   targets included. A manual run can instead give `seconds_per_project`
+   (split over the project's targets) and a longer `timeout_minutes`, e.g.
+   7200 and 180 for a 2-hour run.
 5. Writes the report to the job summary and uploads it as an artifact.
 6. Opens an issue in this repository (label `fuzz-finding`) for each new
    finding, one per (project, target, failure kind, layout), with the minimal
@@ -142,7 +168,8 @@ Then add the project name to the matrix in `.github/workflows/fuzz.yml`.
 
 Useful `Target` options: `dtypes`, `tolerances` (per dtype `(atol, rtol)`),
 `params` (draws scalar arguments such as `eps`), `noncontiguous`,
-`check_determinism`, `mutates_inputs`, `max_numel`.
+`check_determinism`, `mutates_inputs`, `max_numel`, and for backward
+passes `backward`, `grad_inputs`, `grad_tolerances`, `mutates_grad_output`.
 
 ## Coverage feedback under the CPU interpreter
 
@@ -178,7 +205,7 @@ This is an MVP. Not yet done:
   "coverage" still means dtype x layout x size-class buckets; on CPU the
   interpreter coverage below is used.
 - Per-case timeouts for hanging kernels.
-- Backward passes, and metamorphic checks for ops without a simple reference.
+- Metamorphic checks for ops without a simple reference.
 - A hardware matrix (Ampere, Hopper, Blackwell).
 
 ## License

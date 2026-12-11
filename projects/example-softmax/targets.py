@@ -1,8 +1,9 @@
-"""Row-wise softmax in Triton: one correct kernel and two seeded bugs.
+"""Row-wise softmax in Triton: one correct kernel and three seeded bugs.
 
-Both buggy variants pass the usual fixed-shape check (contiguous input, a
-power-of-two row length such as 1024). The fuzzer should flag both and pass
-the correct one.
+All buggy variants pass the usual fixed-shape check (contiguous input, a
+power-of-two row length such as 1024). The fuzzer should flag them and pass
+the correct one. The correct kernel and softmax_grad_tail_bug also have a
+Triton backward, fuzzed as "<name>-backward" targets.
 """
 
 import torch
@@ -31,8 +32,45 @@ def _launch(x: torch.Tensor, row_stride: int, mask_fill: float) -> torch.Tensor:
     return out
 
 
+@triton.jit
+def _softmax_backward_kernel(dx_ptr, dy_ptr, y_ptr, n_cols, BLOCK: tl.constexpr, MASK_FILL: tl.constexpr):
+    # dx = y * (dy - sum(dy * y)); all three are packed (contiguous) here.
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK)
+    mask = offs < n_cols
+    y = tl.load(y_ptr + row * n_cols + offs, mask=mask, other=MASK_FILL).to(tl.float32)
+    dy = tl.load(dy_ptr + row * n_cols + offs, mask=mask, other=MASK_FILL).to(tl.float32)
+    dot = tl.sum(dy * y, axis=0)
+    tl.store(dx_ptr + row * n_cols + offs, (y * (dy - dot)).to(dx_ptr.dtype.element_ty), mask=mask)
+
+
+class _Softmax(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, backward_mask_fill):
+        y = _launch(x, x.stride(0), float("-inf"))
+        ctx.save_for_backward(y)
+        ctx.backward_mask_fill = backward_mask_fill
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        (y,) = ctx.saved_tensors
+        dy = dy.contiguous()
+        dx = torch.empty_like(y)
+        m, n = y.shape
+        _softmax_backward_kernel[(m,)](dx, dy, y, n, BLOCK=triton.next_power_of_2(n), MASK_FILL=ctx.backward_mask_fill)
+        return dx, None
+
+
 def softmax(x):
-    return _launch(x, x.stride(0), float("-inf"))
+    return _Softmax.apply(x, 0.0)
+
+
+def softmax_grad_tail_bug(x):
+    # Bug in the backward only: masked lanes load 1.0, so when the row
+    # length is not a power of two the padding adds 1 * 1 per lane to
+    # sum(dy * y). The forward output is correct.
+    return _Softmax.apply(x, 1.0)
 
 
 def softmax_tail_bug(x):
@@ -56,7 +94,16 @@ DIMS = {"M": Dim(min=1, max=48), "N": Dim(min=1, max=2048)}
 INPUTS = [Tensor("x", ("M", "N"))]
 
 TARGETS = [
-    Target("softmax", softmax, reference, INPUTS, DIMS, description="correct"),
+    Target("softmax", softmax, reference, INPUTS, DIMS, description="correct", backward=True),
     Target("softmax_tail_bug", softmax_tail_bug, reference, INPUTS, DIMS, description="seeded bug: tail masking"),
     Target("softmax_stride_bug", softmax_stride_bug, reference, INPUTS, DIMS, description="seeded bug: ignores row stride"),
+    Target(
+        "softmax_grad_tail_bug",
+        softmax_grad_tail_bug,
+        reference,
+        INPUTS,
+        DIMS,
+        description="seeded bug: backward tail masking",
+        backward=True,
+    ),
 ]

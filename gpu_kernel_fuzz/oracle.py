@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 import torch
 
-from .case import Case, build_inputs
+from .case import Case, _values, build_inputs
 from .spec import Target
 
 _LAYOUT_REJECTION = re.compile(r"contiguous|view size is not compatible|stride", re.IGNORECASE)
@@ -44,8 +44,11 @@ def _bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
     return bool(same.all())
 
 
-def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float) -> Optional[Verdict]:
-    """Return a failing Verdict, or None if `out` matches `ref`."""
+def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float, atol_scale: float = 1.0) -> Optional[Verdict]:
+    """Return a failing Verdict, or None if `out` matches `ref`.
+
+    atol is multiplied by atol_scale (used for gradients, see _check_backward).
+    """
     if tuple(out.shape) != tuple(ref.shape):
         return Verdict(False, "shape", f"got shape {tuple(out.shape)}, expected {tuple(ref.shape)}")
     o = out.detach().to("cpu", torch.float64)
@@ -66,6 +69,7 @@ def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float) -> O
     if not finite.any():
         return None
     err = (o - r).abs()[finite]
+    atol = atol * atol_scale
     allowed = atol + rtol * r.abs()[finite]
     bad = err > allowed
     if bad.any():
@@ -91,6 +95,8 @@ def check(target: Target, case: Case, device: str, tracer=None) -> Verdict:
 
 
 def _check(target: Target, case: Case, device: str, tracer) -> tuple[Verdict, set]:
+    if target.mode == "backward":
+        return _check_backward(target, case, device, tracer)
     inputs = build_inputs(target, case, device)
     ref_inputs = {k: v.detach().to("cpu", torch.float64) if v.dtype.is_floating_point else v.cpu() for k, v in inputs.items()}
 
@@ -146,3 +152,186 @@ def _check(target: Target, case: Case, device: str, tracer) -> tuple[Verdict, se
                 return Verdict(False, "nondeterministic", f"output {i} differs between two runs on identical input"), features
 
     return Verdict(True), features
+
+
+# --- Backward passes ---------------------------------------------------------
+# Seed offset for the upstream gradient, so it is independent of the inputs.
+_GRAD_SEED_OFFSET = 0x6B1D
+
+
+def _upstream_grads(case: Case, specs: list, device: str) -> list[Optional[torch.Tensor]]:
+    """A random upstream gradient per (shape, dtype) spec (None: no gradient).
+
+    Values come from the case seed and value distribution, rounded to the
+    output's dtype, so the kernel and the reference see the same numbers.
+    """
+    gen = torch.Generator().manual_seed(case.seed + _GRAD_SEED_OFFSET)
+    grads: list[Optional[torch.Tensor]] = []
+    for spec in specs:
+        if spec is None:
+            grads.append(None)
+            continue
+        shape, dtype = spec
+        grads.append(_values(tuple(shape), case.values, gen).to(dtype).to(device))
+    return grads
+
+
+def _grad_specs(tensors) -> list:
+    return [(t.shape, t.dtype) if t is not None and t.dtype.is_floating_point and t.requires_grad else None for t in tensors]
+
+
+def _forward_backward(fn, inputs, params, names, case: Case, device: str):
+    """Run fn with grads enabled on `names`; return (grads, upstream grads)."""
+    # detach() keeps the storage and strides, so padded inputs stay padded
+    # and in-place writes to them are still visible to the mutation check.
+    leaves = {k: (v.detach().requires_grad_(True) if k in names else v) for k, v in inputs.items()}
+    with torch.enable_grad():
+        outs = _as_tuple(fn(**leaves, **params))
+        upstream = _upstream_grads(case, _grad_specs(outs), device)
+        pairs = [(o, g) for o, g in zip(outs, upstream) if g is not None]
+        if not pairs:
+            raise RuntimeError("no output requires grad; is the backward wired to autograd?")
+        grads = torch.autograd.grad(
+            [o for o, _ in pairs], [leaves[n] for n in names], [g for _, g in pairs], allow_unused=True
+        )
+    # An unused input has a zero gradient.
+    grads = tuple(torch.zeros_like(leaves[n]) if g is None else g for n, g in zip(names, grads))
+    return grads, upstream
+
+
+# A gradient passes if its max error is at most this many times the max error
+# of PyTorch's own autograd through the reference in the case dtype.
+SAME_DTYPE_ERROR_FACTOR = 2.0
+
+
+def _same_dtype_reference_errors(target: Target, case: Case, names, upstream, ref_grads) -> list[Optional[float]]:
+    """Max abs error, per input grad, of PyTorch autograd in the case dtype on CPU.
+
+    None for a grad when the reference cannot run in that dtype, or when its
+    result has no finite elements to compare.
+    """
+    try:
+        inputs = build_inputs(target, case, "cpu")
+        leaves = {k: (v.detach().clone().requires_grad_(True) if k in names else v) for k, v in inputs.items()}
+        with torch.enable_grad():
+            outs = _as_tuple(target.reference(**leaves, **case.params))
+            pairs = [(o, g) for o, g in zip(outs, upstream) if g is not None]
+            grads = torch.autograd.grad(
+                [o for o, _ in pairs], [leaves[n] for n in names], [g.detach().to("cpu", o.dtype) for o, g in pairs], allow_unused=True
+            )
+    except Exception:  # noqa: BLE001
+        return [None] * len(names)
+    errs: list[Optional[float]] = []
+    for g, r in zip(grads, ref_grads):
+        if g is None:
+            errs.append(None)
+            continue
+        finite = torch.isfinite(g) & torch.isfinite(r)
+        if not finite.any():
+            errs.append(None)
+            continue
+        errs.append(float((g.detach().to(torch.float64) - r.detach())[finite].abs().max()))
+    return errs
+
+
+def _check_backward(target: Target, case: Case, device: str, tracer) -> tuple[Verdict, set]:
+    names = target.differentiable_inputs()
+    inputs = build_inputs(target, case, device)
+    ref_inputs = {k: v.detach().to("cpu", torch.float64) if v.dtype.is_floating_point else v.cpu() for k, v in inputs.items()}
+    features: set = set()
+
+    # Reference forward first: rejecting the input makes the case invalid.
+    ref_leaves = {k: (v.requires_grad_(True) if k in names else v) for k, v in ref_inputs.items()}
+    try:
+        with torch.enable_grad():
+            ref_outs = _as_tuple(target.reference(**ref_leaves, **case.params))
+    except Exception as exc:  # noqa: BLE001
+        return Verdict(True, "invalid", f"reference rejected input: {exc!r}"), features
+
+    try:
+        if tracer is not None:
+            with tracer.collect() as features:
+                grads, upstream = _forward_backward(target.kernel, inputs, case.params, names, case, device)
+        else:
+            grads, upstream = _forward_backward(target.kernel, inputs, case.params, names, case, device)
+        _sync(device)
+    except Exception as exc:  # noqa: BLE001
+        if case.layout == "padded" and _LAYOUT_REJECTION.search(str(exc)):
+            return Verdict(True, "invalid", f"kernel rejects non-contiguous input: {exc}"), features
+        return Verdict(False, "exception", traceback.format_exc(limit=6)), features
+
+    # The upstream grads as generated: the kernel may have overwritten its copy.
+    seen_upstream = upstream
+    upstream = _upstream_grads(case, [None if g is None else (g.shape, g.dtype) for g in seen_upstream], "cpu")
+    if len(ref_outs) != len(upstream):
+        return Verdict(False, "shape", f"kernel returned {len(upstream)} tensors, reference {len(ref_outs)}"), features
+    pairs = [(r, g) for r, g in zip(ref_outs, upstream) if g is not None]
+    for r, g in pairs:
+        if tuple(r.shape) != tuple(g.shape):
+            return Verdict(False, "shape", f"forward output shape {tuple(g.shape)}, expected {tuple(r.shape)}"), features
+    try:
+        ref_grads = torch.autograd.grad(
+            [r for r, _ in pairs],
+            [ref_leaves[n] for n in names],
+            [g.detach().to("cpu", torch.float64) for _, g in pairs],
+            allow_unused=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return Verdict(True, "invalid", f"reference backward failed: {exc!r}"), features
+    ref_grads = tuple(torch.zeros_like(ref_leaves[n]) if g is None else g for n, g in zip(names, ref_grads))
+
+    atol, rtol = target.tolerance(case.torch_dtype)
+    # Gradient elements are sums of products of upstream grads and saved
+    # activations, which cancel. Measure atol against the largest finite
+    # magnitude of the upstream grad and of the expected gradient.
+    def _max_finite(t):
+        t = t.detach().to("cpu", torch.float64).abs()
+        t = t[torch.isfinite(t)]
+        return float(t.max()) if t.numel() else 0.0
+
+    upstream_scale = max([_max_finite(g) for g in upstream if g is not None] + [0.0])
+    same_dtype_errs = None
+    for i, (name, got, want) in enumerate(zip(names, grads, ref_grads)):
+        scale = max(1.0, upstream_scale, _max_finite(want))
+        failure = compare(got, want, atol, rtol, atol_scale=scale)
+        if failure and failure.kind == "numeric":
+            # A backward that saves its forward output in a low-precision
+            # dtype (as nearly all do) inherits that rounding. Accept the
+            # gradient when it is no worse than the reference evaluated
+            # by PyTorch in the case dtype, within a factor.
+            if same_dtype_errs is None:
+                same_dtype_errs = _same_dtype_reference_errors(target, case, names, upstream, ref_grads)
+            limit = same_dtype_errs[i]
+            if limit is not None and failure.stats["max_abs_err"] <= SAME_DTYPE_ERROR_FACTOR * limit:
+                continue
+            if limit is not None:
+                failure.detail += f"; PyTorch in {case.dtype} is off by at most {limit:.3g}"
+        if failure:
+            failure.detail = f"grad of '{name}': {failure.detail}"
+            return failure, features
+
+    # Determinism first: the rerun rebuilds its inputs, so it does not
+    # depend on whether this run overwrote them.
+    if target.check_determinism:
+        try:
+            grads2, _ = _forward_backward(target.kernel, build_inputs(target, case, device), case.params, names, case, device)
+            _sync(device)
+        except Exception:  # noqa: BLE001
+            return Verdict(False, "exception", "second run raised:\n" + traceback.format_exc(limit=6)), features
+        for name, a, b in zip(names, grads, grads2):
+            if not _bitwise_equal(a, b):
+                return Verdict(False, "nondeterministic", f"grad of '{name}' differs between two runs on identical input"), features
+
+    if not target.mutates_inputs:
+        pristine = build_inputs(target, case, device)
+        for name, tensor in inputs.items():
+            if not _bitwise_equal(tensor, pristine[name]):
+                return Verdict(False, "input_mutated", f"forward+backward modified the input '{name}' in place"), features
+
+    if not target.mutates_grad_output:
+        for i, (g, f) in enumerate(zip(seen_upstream, upstream)):
+            if g is not None and not _bitwise_equal(g.cpu(), f):
+                return Verdict(False, "grad_output_mutated", f"backward modified the upstream gradient of output {i} in place"), features
+
+    return Verdict(True), features
+
