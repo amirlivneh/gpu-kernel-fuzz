@@ -44,16 +44,6 @@ jobs:
           key: corpus-${{ matrix.project }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: corpus-${{ matrix.project }}-
 
-      # One-time migration from the old `corpus` branch; removed after the
-      # first run that saves to the cache.
-      - name: Import corpus from the old corpus branch
-        if: steps.corpus.outputs.cache-matched-key == ''
-        run: |
-          if git ls-remote --exit-code --heads origin corpus >/dev/null; then
-            git fetch --depth 1 origin corpus
-            git archive FETCH_HEAD "corpus/${{ matrix.project }}" | tar -x || true
-          fi
-
       - name: Show corpus size
         run: find corpus -name '*.jsonl' 2>/dev/null | xargs -r wc -l || true
 
