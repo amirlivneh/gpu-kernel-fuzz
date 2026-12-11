@@ -74,6 +74,9 @@ class Target:
     mutates_inputs: bool = False
     # Upper bound on elements per input tensor, to keep cases cheap.
     max_numel: int = 1 << 20
+    # Set for kernels that cannot run under Triton's CPU interpreter; they
+    # are skipped (not failed) on CPU runners.
+    requires_gpu: bool = False
     description: str = ""
 
     def tolerance(self, dtype: torch.dtype) -> tuple[float, float]:

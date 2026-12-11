@@ -66,6 +66,14 @@ def cmd_run(args) -> int:
     _prepare(device)
     project = load_project(args.project)
     targets = [t for t in project.targets if not args.target or t.name in args.target]
+    if device == "cpu":
+        gpu_only = [t.name for t in targets if t.requires_gpu]
+        if gpu_only:
+            print(f"skipping GPU-only target(s) on CPU: {', '.join(gpu_only)}")
+        targets = [t for t in targets if not t.requires_gpu]
+        if not targets and args.allow_skip:
+            print("no CPU-capable targets; skipping")
+            return 0
     if not targets:
         print("no matching targets", file=sys.stderr)
         return 2

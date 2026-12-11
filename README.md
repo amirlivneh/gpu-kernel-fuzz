@@ -34,8 +34,8 @@ values) until no smaller case fails the same way, and comes with a one-line
 
 | Project | Upstream | Targets | Runs on CPU runner |
 |---|---|---|---|
-| `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) `main` | rms_norm, layer_norm, swiglu, geglu, softmax | yes |
-| `flash-linear-attention` | [fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention) `main` | l2norm, rms_norm, logsumexp | yes |
+| `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) `main` | rms_norm, layer_norm, swiglu, geglu, softmax | softmax only |
+| `flash-linear-attention` | [fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention) `main` | l2norm, rms_norm, logsumexp | logsumexp only |
 | `flaggems` | [FlagOpen/FlagGems](https://github.com/FlagOpen/FlagGems) `master` | softmax, log_softmax, cumsum, rms_norm | GPU only |
 | `example-softmax` | (in this repo) | a correct Triton softmax and two seeded bugs | yes |
 
@@ -62,8 +62,9 @@ sanitizer step is skipped.
 
 To fuzz on real GPUs, set the repository variable `GPU_RUNNER` to the label
 of a GPU runner: a GitHub GPU larger runner (Team or Enterprise Cloud plans)
-or a self-hosted machine. Projects marked `requires_gpu: true` are skipped
-until then.
+or a self-hosted machine. Projects marked `requires_gpu: true` in
+`project.yaml`, and targets marked `requires_gpu=True`, are skipped until
+then.
 
 ## Running locally
 

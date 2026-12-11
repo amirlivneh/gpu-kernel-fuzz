@@ -46,9 +46,20 @@ def logsumexp_ref(x):
     return torch.logsumexp(x, dim=-1)
 
 
+# l2norm and rms_norm go through fla's input guard and autotuner, which need
+# an active GPU driver (first CI run: "0 active drivers"). logsumexp_fwd runs
+# under the CPU interpreter.
 TARGETS = [
-    Target("l2norm", l2_norm, l2_norm_ref, [Tensor("x", ROW_N)], DIMS, params=_eps),
-    Target("rms_norm", rms_norm, rms_norm_ref, [Tensor("x", ROW_N), Tensor("weight", ("N",))], DIMS, params=_eps),
+    Target("l2norm", l2_norm, l2_norm_ref, [Tensor("x", ROW_N)], DIMS, params=_eps, requires_gpu=True),
+    Target(
+        "rms_norm",
+        rms_norm,
+        rms_norm_ref,
+        [Tensor("x", ROW_N), Tensor("weight", ("N",))],
+        DIMS,
+        params=_eps,
+        requires_gpu=True,
+    ),
     # logsumexp_fwd always returns float32, so compare at float32 tolerance.
     Target(
         "logsumexp",
