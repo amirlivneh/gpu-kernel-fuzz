@@ -2,7 +2,7 @@ name: continuous-fuzzing
 
 # Every 6 hours: install the latest commit of each project's default branch,
 # replay the saved corpus (regressions), fuzz new cases, and save the grown
-# corpus to the `corpus` branch.
+# corpus to the GitHub Actions cache.
 on:
   schedule:
     - cron: "17 */6 * * *"
@@ -34,14 +34,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch saved corpus
+      # The corpus lives in the Actions cache, one entry per project per run.
+      # restore-keys picks the most recent entry for this project.
+      - name: Restore corpus
+        id: corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: corpus/${{ matrix.project }}
+          key: corpus-${{ matrix.project }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: corpus-${{ matrix.project }}-
+
+      # One-time migration from the old `corpus` branch; removed after the
+      # first run that saves to the cache.
+      - name: Import corpus from the old corpus branch
+        if: steps.corpus.outputs.cache-matched-key == ''
         run: |
-          mkdir -p corpus
           if git ls-remote --exit-code --heads origin corpus >/dev/null; then
             git fetch --depth 1 origin corpus
-            git archive FETCH_HEAD corpus | tar -x
+            git archive FETCH_HEAD "corpus/${{ matrix.project }}" | tar -x || true
           fi
-          find corpus -name '*.jsonl' | xargs -r wc -l
+
+      - name: Show corpus size
+        run: find corpus -name '*.jsonl' 2>/dev/null | xargs -r wc -l || true
 
       - uses: actions/setup-python@v5
         with:
@@ -105,55 +119,9 @@ jobs:
           path: out/${{ matrix.project }}
           if-no-files-found: ignore
 
-      - name: Upload corpus
-        if: always()
-        uses: actions/upload-artifact@v4
+      - name: Save corpus
+        if: always() && hashFiles(format('corpus/{0}/*.jsonl', matrix.project)) != ''
+        uses: actions/cache/save@v4
         with:
-          name: corpus-${{ matrix.project }}
           path: corpus/${{ matrix.project }}
-          if-no-files-found: ignore
-
-  save-corpus:
-    needs: fuzz
-    if: always()
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Switch to the corpus branch
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git ls-remote --exit-code --heads origin corpus >/dev/null; then
-            git checkout corpus
-          else
-            git checkout --orphan corpus
-            git rm -rf --quiet .
-          fi
-
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: corpus-*
-          path: downloaded
-
-      - name: Commit and push corpus
-        run: |
-          mkdir -p corpus
-          for d in downloaded/corpus-*; do
-            [ -d "$d" ] || continue
-            project=${d#downloaded/corpus-}
-            mkdir -p "corpus/$project"
-            cp -r "$d"/. "corpus/$project/"
-          done
-          rm -rf downloaded
-          git add corpus
-          if git diff --cached --quiet; then
-            echo "Corpus unchanged"
-            exit 0
-          fi
-          git commit -m "Update fuzzing corpus (run ${{ github.run_number }})"
-          git push origin corpus
+          key: corpus-${{ matrix.project }}-${{ github.run_id }}-${{ github.run_attempt }}

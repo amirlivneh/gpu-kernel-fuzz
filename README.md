@@ -50,8 +50,13 @@ project it:
    is reported as a **regression** in that commit.
 4. Fuzzes new cases for a fixed time per target (default 300 s).
 5. Writes the report to the job summary and uploads it as an artifact.
-6. Commits the grown corpus to the `corpus` branch
-   (`corpus/<project>/<target>.jsonl`).
+6. Saves the grown corpus (`corpus/<project>/<target>.jsonl`) to the
+   GitHub Actions cache, one entry per project per run; the next run restores
+   the most recent one. Nothing is committed. A cache entry that goes unused
+   for 7 days is evicted, which the 6-hour schedule prevents. To copy a
+   corpus locally, download the newest `corpus-<project>-*` entry from the
+   repository's Actions > Caches page, or run the fuzzer locally with
+   `--corpus`.
 
 ### GPU runners
 
