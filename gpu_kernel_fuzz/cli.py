@@ -1,4 +1,4 @@
-"""Command line: gpu-kernel-fuzz {run,replay,list} PROJECT_DIR."""
+"""Command line: gpu-kernel-fuzz {list,run,replay,show,file-issues}."""
 
 from __future__ import annotations
 
@@ -48,6 +48,12 @@ def cmd_show(args) -> int:
     meta["install"] = [cmd.replace("{commit}", commit) for cmd in meta.get("install", []) or []]
     print(json.dumps(meta))
     return 0
+
+
+def cmd_file_issues(args) -> int:
+    from .issues import main_file_issues
+
+    return main_file_issues(args.findings, args.repo, args.run_url, args.dry_run)
 
 
 def cmd_run(args) -> int:
@@ -161,6 +167,13 @@ def main(argv=None) -> int:
     p_show.add_argument("project")
     p_show.add_argument("--commit", default="")
     p_show.set_defaults(func=cmd_show)
+
+    p_issues = sub.add_parser("file-issues", help="open GitHub issues in this repo for findings in a findings.json")
+    p_issues.add_argument("findings", help="findings.json written by run")
+    p_issues.add_argument("--repo", required=True, help="owner/name of the repository to file in (this repo, never upstream)")
+    p_issues.add_argument("--run-url", default="", help="link to the CI run, shown in the issue")
+    p_issues.add_argument("--dry-run", action="store_true", help="print what would be done; change nothing")
+    p_issues.set_defaults(func=cmd_file_issues)
 
     p_replay = sub.add_parser("replay", parents=[common], help="re-run one case from a report")
     p_replay.add_argument("--case", required=True, help="case JSON from findings.json or report.md")

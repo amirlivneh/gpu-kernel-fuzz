@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  issues: write  # file-issues opens and updates issues in this repository
 
 concurrency:
   group: continuous-fuzzing
@@ -100,6 +101,19 @@ jobs:
           # 0 = clean, 1 = findings (reported in the summary and artifacts),
           # anything else = the harness itself failed.
           [ "$code" -le 1 ]
+
+      # One issue per (project, target, kind, layout). A known finding updates
+      # the "Last seen" line of its open issue instead of opening a new one; a
+      # finding whose issue was closed as completed reopens it. Issues are only
+      # ever filed in this repository, never upstream.
+      - name: Open issues for findings
+        if: always() && hashFiles(format('out/{0}/findings.json', matrix.project)) != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          gpu-kernel-fuzz file-issues out/${{ matrix.project }}/findings.json \
+            --repo "${{ github.repository }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
       - name: Upload report
         if: always()

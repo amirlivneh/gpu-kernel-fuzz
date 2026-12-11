@@ -50,7 +50,16 @@ project it:
    is reported as a **regression** in that commit.
 4. Fuzzes new cases for a fixed time per target (default 300 s).
 5. Writes the report to the job summary and uploads it as an artifact.
-6. Saves the grown corpus (`corpus/<project>/<target>.jsonl`) to the
+6. Opens an issue in this repository (label `fuzz-finding`) for each new
+   finding, one per (project, target, failure kind, layout), with the minimal
+   case, the upstream commit, a replay command and a link to the run. A
+   finding that already has an open issue only updates that issue's "Last
+   seen" line, so the 6-hourly runs do not pile up duplicates. Close an issue
+   as *completed* when the bug is fixed (it is reopened if the bug comes back)
+   or as *not planned* to stop tracking it. Issues are never filed upstream.
+   To preview locally: `gpu-kernel-fuzz file-issues out/findings.json --repo
+   OWNER/NAME --dry-run`.
+7. Saves the grown corpus (`corpus/<project>/<target>.jsonl`) to the
    GitHub Actions cache, one entry per project per run; the next run restores
    the most recent one. Nothing is committed. A cache entry that goes unused
    for 7 days is evicted, which the 6-hour schedule prevents. To copy a
@@ -134,7 +143,6 @@ This is an MVP. Not yet done:
   [cuFuzz](https://github.com/NVlabs/cuFuzz)); today "coverage" means
   dtype x layout x size-class buckets.
 - Per-case timeouts for hanging kernels.
-- Automatic issue filing for new findings.
 - Backward passes, and metamorphic checks for ops without a simple reference.
 - A hardware matrix (Ampere, Hopper, Blackwell).
 
