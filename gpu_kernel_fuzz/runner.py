@@ -44,6 +44,9 @@ class TargetResult:
     invalid: int = 0
     seconds: float = 0.0
     findings: list[Finding] = field(default_factory=list)
+    # Set when the target could not be exercised at all (every case errored),
+    # which points at the setup, not at a kernel bug.
+    error: Optional[str] = None
     coverage: Counter = field(default_factory=Counter)
     # A few passing cases with new coverage keys, kept for sanitizer replay.
     passing_sample: list[Case] = field(default_factory=list)
@@ -88,6 +91,10 @@ def fuzz_target(
         corpus.consider(small, reason="finding")
         tag = " REGRESSION" if regression else ""
         log(f"  [{target.name}]{tag} {finding.kind} ({small.dtype}, {small.layout}) dims={small.dims}")
+        detail_lines = [l for l in small_v.detail.strip().splitlines() if l.strip()]
+        for line in detail_lines[-3:]:
+            log(f"      {line.strip()}")
+        log(f"      replay case: {small.to_json()}")
         return len(result.findings) >= max_findings
 
     # 1. Replay the saved corpus. Cases saved for coverage passed when they
@@ -103,6 +110,7 @@ def fuzz_target(
             break
 
     # 2. Fuzz new cases.
+    exceptions_only = 0
     while result.cases < iterations and len(result.findings) < max_findings:
         if seconds is not None and time.monotonic() - start > seconds:
             break
@@ -118,6 +126,14 @@ def fuzz_target(
             if corpus.consider(case) and len(result.passing_sample) < 8:
                 result.passing_sample.append(case)
             continue
+        if verdict.kind == "exception":
+            exceptions_only += 1
+            if exceptions_only == result.cases and result.cases >= 20:
+                result.error = "every case raised an exception; check the target's setup:\n" + verdict.detail.strip()
+                log(f"  [{target.name}] SETUP ERROR: every one of the first {result.cases} cases raised")
+                for line in verdict.detail.strip().splitlines()[-4:]:
+                    log(f"      {line.strip()}")
+                break
         if record_failure(case, verdict, regression=False):
             break
 

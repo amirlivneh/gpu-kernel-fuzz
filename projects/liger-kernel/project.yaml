@@ -6,5 +6,6 @@ language: triton
 # can run under Triton's interpreter on a CPU runner.
 requires_gpu: false
 install:
+  - pip install packaging
   - pip install --no-deps "git+https://github.com/linkedin/Liger-Kernel@{commit}"
 targets: targets.py

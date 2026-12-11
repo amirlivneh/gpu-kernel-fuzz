@@ -95,9 +95,13 @@ def cmd_run(args) -> int:
                             r.findings.append(Finding(r.target, f"sanitizer:{tool}", case, case, report, sanitizer=report))
                             print(f"  [{r.target}] sanitizer:{tool} dims={case.dims}")
 
+    errors = [r for r in results if r.error]
     json_path, md_path = write_reports(project, results, Path(args.out), device, upstream_commit=args.upstream_commit)
     total = sum(len(r.findings) for r in results)
     print(f"{total} finding(s). Report: {md_path}")
+    if errors:
+        print(f"setup error in {len(errors)} target(s): {', '.join(r.target for r in errors)}", file=sys.stderr)
+        return 2
     return 1 if total else 0
 
 
@@ -156,7 +160,13 @@ def main(argv=None) -> int:
     p_replay.set_defaults(func=cmd_replay)
 
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except Exception:  # noqa: BLE001 - a crash in the harness must not look like "findings"
+        import traceback
+
+        traceback.print_exc()
+        return 2
 
 
 if __name__ == "__main__":

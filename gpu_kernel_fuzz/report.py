@@ -27,6 +27,7 @@ def write_reports(
                 "corpus_replayed": r.corpus_replayed,
                 "corpus_added": r.corpus_added,
                 "invalid": r.invalid,
+                "error": r.error,
                 "seconds": round(r.seconds, 2),
                 "coverage": dict(r.coverage),
                 "findings": [
@@ -50,6 +51,9 @@ def write_reports(
             f"| `{r.target}` | {r.corpus_replayed} | {r.cases} | {r.corpus_added} | {len(r.findings)} | {r.seconds:.1f} |"
         )
     lines.append("")
+    for r in results:
+        if r.error:
+            lines += [f"## {r.target}: setup error", "", "```", r.error, "```", ""]
     if total == 0:
         lines.append("No findings.")
     for r in results:
