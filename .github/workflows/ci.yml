@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      TRITON_INTERPRET: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install triton
+          pip install -e ".[dev]"
+      - name: Unit tests (seeded-bug kernels must be caught, correct kernel must pass)
+        run: pytest -q
+      - name: Fuzz the correct example kernel
+        run: gpu-kernel-fuzz run projects/example-softmax --target softmax --iterations 100 --device cpu

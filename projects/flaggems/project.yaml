@@ -1,0 +1,10 @@
+name: flaggems
+repo: https://github.com/FlagOpen/FlagGems
+branch: master
+language: triton
+# FlagGems detects the accelerator vendor at import time, so it needs a GPU
+# runner. On CPU runners this project is skipped.
+requires_gpu: true
+install:
+  - pip install --no-deps "git+https://github.com/FlagOpen/FlagGems@{commit}"
+targets: targets.py

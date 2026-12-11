@@ -1,0 +1,159 @@
+name: continuous-fuzzing
+
+# Every 6 hours: install the latest commit of each project's default branch,
+# replay the saved corpus (regressions), fuzz new cases, and save the grown
+# corpus to the `corpus` branch.
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds_per_target:
+        description: Fuzzing time per target, in seconds
+        default: "300"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: continuous-fuzzing
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: fuzz ${{ matrix.project }}
+    # Set the repository variable GPU_RUNNER to a GPU runner label (a GitHub
+    # GPU larger runner or a self-hosted machine) to fuzz on real hardware.
+    # Without it, kernels run on CPU through Triton's interpreter.
+    runs-on: ${{ vars.GPU_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [liger-kernel, flash-linear-attention, flaggems]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch saved corpus
+        run: |
+          mkdir -p corpus
+          if git ls-remote --exit-code --heads origin corpus >/dev/null; then
+            git fetch --depth 1 origin corpus
+            git archive FETCH_HEAD corpus | tar -x
+          fi
+          find corpus -name '*.jsonl' | xargs -r wc -l
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyTorch, Triton and gpu-kernel-fuzz
+        run: |
+          if command -v nvidia-smi >/dev/null && nvidia-smi >/dev/null 2>&1; then
+            pip install torch triton
+          else
+            pip install torch --index-url https://download.pytorch.org/whl/cpu
+            pip install triton
+          fi
+          pip install -e .
+
+      - name: Resolve upstream commit
+        id: upstream
+        run: |
+          meta=$(gpu-kernel-fuzz show projects/${{ matrix.project }})
+          repo=$(echo "$meta" | jq -r .repo)
+          branch=$(echo "$meta" | jq -r .branch)
+          sha=$(git ls-remote "$repo" "refs/heads/$branch" | cut -f1)
+          test -n "$sha"
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
+          echo "requires_gpu=$(echo "$meta" | jq -r .requires_gpu)" >> "$GITHUB_OUTPUT"
+          python -c "import torch; print('gpu=' + str(torch.cuda.is_available()).lower())" >> "$GITHUB_OUTPUT"
+          echo "Fuzzing $repo@$branch ($sha)"
+
+      - name: Install ${{ matrix.project }}
+        if: steps.upstream.outputs.requires_gpu != 'true' || steps.upstream.outputs.gpu == 'true'
+        run: |
+          gpu-kernel-fuzz show projects/${{ matrix.project }} --commit ${{ steps.upstream.outputs.commit }} \
+            | jq -r '.install[]' | while read -r cmd; do echo "+ $cmd"; bash -ec "$cmd"; done
+
+      - name: Fuzz
+        run: |
+          set +e
+          gpu-kernel-fuzz run projects/${{ matrix.project }} \
+            --corpus corpus \
+            --out out/${{ matrix.project }} \
+            --seconds "${{ inputs.seconds_per_target || '300' }}" \
+            --iterations 1000000 \
+            --seed ${{ github.run_number }} \
+            --upstream-commit ${{ steps.upstream.outputs.commit }} \
+            --sanitize --allow-skip
+          code=$?
+          if [ -f out/${{ matrix.project }}/report.md ]; then
+            cat out/${{ matrix.project }}/report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "${{ matrix.project }}: skipped (needs a GPU runner)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # 0 = clean, 1 = findings (reported in the summary and artifacts),
+          # anything else = the harness itself failed.
+          [ "$code" -le 1 ]
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-${{ matrix.project }}
+          path: out/${{ matrix.project }}
+          if-no-files-found: ignore
+
+      - name: Upload corpus
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-${{ matrix.project }}
+          path: corpus/${{ matrix.project }}
+          if-no-files-found: ignore
+
+  save-corpus:
+    needs: fuzz
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Switch to the corpus branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin corpus >/dev/null; then
+            git checkout corpus
+          else
+            git checkout --orphan corpus
+            git rm -rf --quiet .
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: corpus-*
+          path: downloaded
+
+      - name: Commit and push corpus
+        run: |
+          mkdir -p corpus
+          for d in downloaded/corpus-*; do
+            [ -d "$d" ] || continue
+            project=${d#downloaded/corpus-}
+            mkdir -p "corpus/$project"
+            cp -r "$d"/. "corpus/$project/"
+          done
+          rm -rf downloaded
+          git add corpus
+          if git diff --cached --quiet; then
+            echo "Corpus unchanged"
+            exit 0
+          fi
+          git commit -m "Update fuzzing corpus (run ${{ github.run_number }})"
+          git push origin corpus

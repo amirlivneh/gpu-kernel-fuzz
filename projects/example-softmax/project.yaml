@@ -1,0 +1,7 @@
+name: example-softmax
+repo: ""
+language: triton
+# Runs on CPU through Triton's interpreter, so CI can exercise it without a GPU.
+requires_gpu: false
+install: []
+targets: targets.py

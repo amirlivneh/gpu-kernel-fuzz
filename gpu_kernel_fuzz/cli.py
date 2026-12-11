@@ -1,0 +1,163 @@
+"""Command line: gpu-kernel-fuzz {run,replay,list} PROJECT_DIR."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+
+def _pick_device(requested: str) -> str:
+    import torch
+
+    if requested == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    return requested
+
+
+def _prepare(device: str) -> None:
+    # Triton kernels run on CPU through Triton's interpreter. The variable
+    # must be set before Triton is imported, i.e. before loading the project.
+    if device == "cpu":
+        if "triton" in sys.modules and os.environ.get("TRITON_INTERPRET") != "1":
+            print("warning: triton was imported before TRITON_INTERPRET was set", file=sys.stderr)
+        os.environ.setdefault("TRITON_INTERPRET", "1")
+
+
+def cmd_list(args) -> int:
+    from .project import load_project
+
+    _prepare(_pick_device(args.device))
+    project = load_project(args.project)
+    print(f"{project.name}  ({project.repo or 'no upstream repo'})")
+    for t in project.targets:
+        dtypes = ", ".join(str(d).replace("torch.", "") for d in t.dtypes)
+        print(f"  {t.name:32s} dims={list(t.dims)} dtypes=[{dtypes}]  {t.description}")
+    return 0
+
+
+def cmd_show(args) -> int:
+    """Print project metadata as JSON (used by CI before installing anything)."""
+    import json
+
+    from .project import load_meta
+
+    meta = load_meta(args.project)
+    commit = args.commit or "{commit}"
+    meta["install"] = [cmd.replace("{commit}", commit) for cmd in meta.get("install", []) or []]
+    print(json.dumps(meta))
+    return 0
+
+
+def cmd_run(args) -> int:
+    from . import sanitize
+    from .project import load_project
+    from .report import write_reports
+    from .corpus import Corpus
+    from .runner import Finding, fuzz_target
+
+    from .project import load_meta
+
+    device = _pick_device(args.device)
+    if load_meta(args.project).get("requires_gpu", True) and device == "cpu":
+        print(f"{args.project} requires a GPU (requires_gpu: true in project.yaml); skipping", file=sys.stderr)
+        return 0 if args.allow_skip else 2
+    _prepare(device)
+    project = load_project(args.project)
+    targets = [t for t in project.targets if not args.target or t.name in args.target]
+    if not targets:
+        print("no matching targets", file=sys.stderr)
+        return 2
+
+    print(f"fuzzing {project.name} on {device}: {len(targets)} target(s), seed {args.seed}")
+    results = []
+    for t in targets:
+        corpus = Corpus(Path(args.corpus) if args.corpus else None, project.name, t.name)
+        r = fuzz_target(t, device, iterations=args.iterations, seconds=args.seconds, seed=args.seed, corpus=corpus)
+        print(
+            f"  {t.name}: replayed {r.corpus_replayed} corpus case(s), fuzzed {r.cases}, "
+            f"+{r.corpus_added} corpus, {len(r.findings)} finding(s), {r.seconds:.1f}s"
+        )
+        results.append(r)
+
+    if args.sanitize:
+        if device != "cuda" or not sanitize.available():
+            print("  skipping sanitizer: needs CUDA and compute-sanitizer on PATH", file=sys.stderr)
+        else:
+            for r in results:
+                for f in r.findings:
+                    f.sanitizer = sanitize.replay_under_sanitizer(str(project.path), f.case) or None
+                for case in r.passing_sample:
+                    for tool in ("memcheck", "racecheck", "initcheck"):
+                        report = sanitize.replay_under_sanitizer(str(project.path), case, tool)
+                        if report:
+                            r.findings.append(Finding(r.target, f"sanitizer:{tool}", case, case, report, sanitizer=report))
+                            print(f"  [{r.target}] sanitizer:{tool} dims={case.dims}")
+
+    json_path, md_path = write_reports(project, results, Path(args.out), device, upstream_commit=args.upstream_commit)
+    total = sum(len(r.findings) for r in results)
+    print(f"{total} finding(s). Report: {md_path}")
+    return 1 if total else 0
+
+
+def cmd_replay(args) -> int:
+    from .case import Case
+    from .oracle import check
+    from .project import load_project
+
+    device = _pick_device(args.device)
+    _prepare(device)
+    project = load_project(args.project)
+    case = Case.from_json(args.case)
+    target = next((t for t in project.targets if t.name == case.target), None)
+    if target is None:
+        print(f"unknown target {case.target}", file=sys.stderr)
+        return 2
+    verdict = check(target, case, device)
+    if not args.quiet:
+        print(f"{case.target}: {verdict.kind}")
+        if verdict.detail:
+            print(verdict.detail)
+    return 0 if verdict.ok else 1
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="gpu-kernel-fuzz", description="Fuzz GPU kernels for wrong answers, crashes and races.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("project", help="project directory (contains project.yaml and targets.py)")
+    common.add_argument("--device", default="auto", help="auto (default), cuda or cpu (Triton interpreter)")
+
+    p_list = sub.add_parser("list", parents=[common], help="list a project's targets")
+    p_list.set_defaults(func=cmd_list)
+
+    p_run = sub.add_parser("run", parents=[common], help="fuzz a project")
+    p_run.add_argument("--target", action="append", help="only this target (repeatable)")
+    p_run.add_argument("--iterations", type=int, default=200, help="cases per target (default 200)")
+    p_run.add_argument("--seconds", type=float, default=None, help="time budget per target")
+    p_run.add_argument("--seed", type=int, default=0)
+    p_run.add_argument("--out", default="out", help="report directory (default ./out)")
+    p_run.add_argument("--corpus", default=None, help="corpus directory to replay first and grow (e.g. ./corpus)")
+    p_run.add_argument("--upstream-commit", default="", help="upstream commit under test, recorded in the report")
+    p_run.add_argument("--allow-skip", action="store_true", help="exit 0 instead of 2 when the project needs a GPU and none is present")
+    p_run.add_argument("--sanitize", action="store_true", help="replay findings and sampled passing cases under compute-sanitizer")
+    p_run.set_defaults(func=cmd_run)
+
+    p_show = sub.add_parser("show", help="print project.yaml as JSON, with {commit} filled in")
+    p_show.add_argument("project")
+    p_show.add_argument("--commit", default="")
+    p_show.set_defaults(func=cmd_show)
+
+    p_replay = sub.add_parser("replay", parents=[common], help="re-run one case from a report")
+    p_replay.add_argument("--case", required=True, help="case JSON from findings.json or report.md")
+    p_replay.add_argument("--quiet", action="store_true")
+    p_replay.set_defaults(func=cmd_replay)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

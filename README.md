@@ -1,1 +1,137 @@
 # gpu-kernel-fuzz
+
+Continuous fuzzing for open-source GPU kernels, in the spirit of OSS-Fuzz.
+
+GPU kernels rarely crash when they are wrong. They return slightly wrong
+numbers, usually only for shapes nobody tested. Most kernel test suites run
+a few hand-picked shapes (often powers of two, always contiguous) through
+`allclose`. Tail-masking bugs, ignored strides and block-size assumptions
+pass those tests and fail in production.
+
+gpu-kernel-fuzz generates shapes, dtypes, memory layouts and value
+distributions aimed at the places those bugs live, checks every output
+against a float64 reference, shrinks each failure to the smallest case that
+still fails, and keeps a corpus that is replayed against every new upstream
+commit.
+
+## What it checks
+
+| Check | Catches |
+|---|---|
+| float64 reference with per-dtype tolerances | wrong answers, precision loss |
+| NaN / inf pattern | overflow, missing masking, divide-by-zero |
+| row-padded (non-contiguous) inputs | kernels that assume `stride == width` |
+| sizes at block edges (`2^k - 1`, `2^k + 1`, primes, 1) | tail-masking and tiling bugs |
+| input left unchanged | accidental in-place writes |
+| two runs bitwise identical | nondeterministic reductions, races |
+| Compute Sanitizer replay (`--sanitize`, GPU only) | out-of-bounds and misaligned access, shared-memory races, uninitialized reads |
+
+Each finding is shrunk (fewer rows, shorter rows, contiguous layout, plainer
+values) until no smaller case fails the same way, and comes with a one-line
+`replay` command.
+
+## Projects
+
+| Project | Upstream | Targets | Runs on CPU runner |
+|---|---|---|---|
+| `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) `main` | rms_norm, layer_norm, swiglu, geglu, softmax | yes |
+| `flash-linear-attention` | [fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention) `main` | l2norm, rms_norm, logsumexp | yes |
+| `flaggems` | [FlagOpen/FlagGems](https://github.com/FlagOpen/FlagGems) `master` | softmax, log_softmax, cumsum, rms_norm | GPU only |
+| `example-softmax` | (in this repo) | a correct Triton softmax and two seeded bugs | yes |
+
+## Continuous fuzzing
+
+`.github/workflows/fuzz.yml` runs every 6 hours (and on demand). For each
+project it:
+
+1. Resolves the latest commit of the upstream default branch.
+2. Installs the project at that commit.
+3. Replays the saved corpus. A corpus case that passed before and fails now
+   is reported as a **regression** in that commit.
+4. Fuzzes new cases for a fixed time per target (default 300 s).
+5. Writes the report to the job summary and uploads it as an artifact.
+6. Commits the grown corpus to the `corpus` branch
+   (`corpus/<project>/<target>.jsonl`).
+
+### GPU runners
+
+GitHub's standard runners have no GPU. Without one, Triton kernels run on
+CPU through Triton's interpreter (`TRITON_INTERPRET=1`). That still finds
+masking, stride and indexing bugs, but not hardware-specific bugs, and the
+sanitizer step is skipped.
+
+To fuzz on real GPUs, set the repository variable `GPU_RUNNER` to the label
+of a GPU runner: a GitHub GPU larger runner (Team or Enterprise Cloud plans)
+or a self-hosted machine. Projects marked `requires_gpu: true` are skipped
+until then.
+
+## Running locally
+
+```sh
+pip install -e ".[dev]"
+gpu-kernel-fuzz list projects/example-softmax
+gpu-kernel-fuzz run projects/example-softmax --iterations 100 --corpus corpus
+gpu-kernel-fuzz replay projects/example-softmax --case '<case JSON from the report>'
+```
+
+`--device auto` (the default) uses CUDA when available and the Triton
+interpreter otherwise. On a GPU machine with the CUDA toolkit, add
+`--sanitize` to replay findings and a sample of passing cases under
+`compute-sanitizer` (memcheck, racecheck, initcheck).
+
+Exit codes: `0` no findings, `1` findings, `2` harness error.
+
+## Adding a project
+
+Create `projects/<name>/project.yaml`:
+
+```yaml
+name: my-kernels
+repo: https://github.com/me/my-kernels
+branch: main
+language: triton
+requires_gpu: false
+install:
+  - pip install --no-deps "git+https://github.com/me/my-kernels@{commit}"
+targets: targets.py
+```
+
+and `projects/<name>/targets.py`, which defines `TARGETS`:
+
+```python
+import torch
+from gpu_kernel_fuzz import Dim, Target, Tensor
+from my_kernels import fused_softmax
+
+TARGETS = [
+    Target(
+        name="softmax",
+        kernel=lambda x: fused_softmax(x),
+        reference=lambda x: torch.softmax(x, dim=-1),  # called in float64 on CPU
+        inputs=[Tensor("x", ("M", "N"))],
+        dims={"M": Dim(1, 64), "N": Dim(1, 8192)},
+    ),
+]
+```
+
+Then add the project name to the matrix in `.github/workflows/fuzz.yml`.
+
+Useful `Target` options: `dtypes`, `tolerances` (per dtype `(atol, rtol)`),
+`params` (draws scalar arguments such as `eps`), `noncontiguous`,
+`check_determinism`, `mutates_inputs`, `max_numel`.
+
+## Status and roadmap
+
+This is an MVP. Not yet done:
+
+- Device-side coverage feedback (for example via NVBit, as in NVIDIA's
+  [cuFuzz](https://github.com/NVlabs/cuFuzz)); today "coverage" means
+  dtype x layout x size-class buckets.
+- Per-case timeouts for hanging kernels.
+- Automatic issue filing for new findings.
+- Backward passes, and metamorphic checks for ops without a simple reference.
+- A hardware matrix (Ampere, Hopper, Blackwell).
+
+## License
+
+MIT

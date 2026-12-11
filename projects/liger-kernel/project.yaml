@@ -1,0 +1,10 @@
+name: liger-kernel
+repo: https://github.com/linkedin/Liger-Kernel
+branch: main
+language: triton
+# Liger falls back to the CPU device when no GPU is present, so the kernels
+# can run under Triton's interpreter on a CPU runner.
+requires_gpu: false
+install:
+  - pip install --no-deps "git+https://github.com/linkedin/Liger-Kernel@{commit}"
+targets: targets.py

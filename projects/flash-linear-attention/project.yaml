@@ -1,0 +1,11 @@
+name: flash-linear-attention
+repo: https://github.com/fla-org/flash-linear-attention
+branch: main
+language: triton
+# fla ships a "cpu" install extra, so its Triton kernels are expected to run
+# under Triton's interpreter on a CPU runner.
+requires_gpu: false
+install:
+  - pip install einops packaging "transformers>=5.6.2,<6"
+  - pip install --no-deps "git+https://github.com/fla-org/flash-linear-attention@{commit}"
+targets: targets.py

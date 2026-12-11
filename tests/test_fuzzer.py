@@ -1,0 +1,84 @@
+from pathlib import Path
+
+import pytest
+import torch
+
+from gpu_kernel_fuzz.case import Case, build_inputs
+from gpu_kernel_fuzz.corpus import Corpus
+from gpu_kernel_fuzz.oracle import check, compare
+from gpu_kernel_fuzz.project import load_project
+from gpu_kernel_fuzz.runner import fuzz_target
+
+ROOT = Path(__file__).resolve().parents[1]
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+@pytest.fixture(scope="module")
+def example():
+    project = load_project(ROOT / "projects" / "example-softmax")
+    return {t.name: t for t in project.targets}
+
+
+def test_correct_kernel_has_no_findings(example):
+    result = fuzz_target(example["softmax"], DEVICE, iterations=40, seed=1, log=lambda *_: None)
+    assert result.findings == []
+    assert result.cases == 40
+
+
+def test_tail_mask_bug_is_found_and_minimized(example):
+    result = fuzz_target(example["softmax_tail_bug"], DEVICE, iterations=60, seed=1, log=lambda *_: None)
+    assert result.findings, "tail-mask bug not found"
+    f = result.findings[0]
+    assert f.kind == "numeric"
+    n = f.case.dims["N"]
+    assert n & (n - 1) != 0, "bug only shows when N is not a power of two"
+    assert f.case.dims["M"] == 1 and n <= 3, f"not minimized: {f.case.dims}"
+    assert f.case.layout == "contiguous"
+
+
+def test_stride_bug_is_found_only_with_padded_rows(example):
+    result = fuzz_target(example["softmax_stride_bug"], DEVICE, iterations=60, seed=1, log=lambda *_: None)
+    assert result.findings, "stride bug not found"
+    assert all(f.case.layout == "padded" for f in result.findings)
+    assert all(f.kind == "numeric" for f in result.findings)
+    assert result.findings[0].case.dims["M"] == 2
+
+
+def test_padded_inputs_are_rebuilt_identically(example):
+    target = example["softmax"]
+    case = Case("softmax", {"M": 3, "N": 5}, "float32", "normal", "padded", seed=7)
+    a = build_inputs(target, case, "cpu")["x"]
+    b = build_inputs(target, case, "cpu")["x"]
+    assert not a.is_contiguous()
+    assert torch.equal(a, b) and a.stride() == b.stride()
+    assert check(target, case, DEVICE).ok
+
+
+def test_compare_flags_nan_and_numeric_mismatches():
+    ref = torch.tensor([1.0, 2.0, float("nan")], dtype=torch.float64)
+    assert compare(ref.clone(), ref, 1e-6, 1e-6) is None
+    assert compare(torch.tensor([1.0, 2.1, float("nan")]), ref, 1e-6, 1e-6).kind == "numeric"
+    assert compare(torch.tensor([1.0, 2.0, 3.0]), ref, 1e-6, 1e-6).kind == "nan_mismatch"
+    assert compare(torch.tensor([1.0, 2.0]), ref, 1e-6, 1e-6).kind == "shape"
+
+
+def test_corpus_is_saved_and_replayed(example, tmp_path):
+    target = example["softmax"]
+    first = fuzz_target(target, DEVICE, iterations=20, seed=2, corpus=Corpus(tmp_path, "ex", "softmax"), log=lambda *_: None)
+    saved = (tmp_path / "ex" / "softmax.jsonl").read_text().splitlines()
+    assert first.corpus_added == len(saved) > 0
+    second = fuzz_target(target, DEVICE, iterations=5, seed=3, corpus=Corpus(tmp_path, "ex", "softmax"), log=lambda *_: None)
+    assert second.corpus_replayed == len(saved)
+
+
+def test_corpus_case_that_starts_failing_is_a_regression(example, tmp_path):
+    # Grow a corpus against the correct kernel, then replay it against the
+    # buggy one, as if upstream had introduced the bug in a new commit.
+    fuzz_target(example["softmax"], DEVICE, iterations=40, seed=4, corpus=Corpus(tmp_path, "ex", "softmax"), log=lambda *_: None)
+    buggy = example["softmax_tail_bug"]
+    buggy.name = "softmax"  # same target name, new implementation
+    try:
+        result = fuzz_target(buggy, DEVICE, iterations=0, corpus=Corpus(tmp_path, "ex", "softmax"), log=lambda *_: None)
+    finally:
+        buggy.name = "softmax_tail_bug"
+    assert result.findings and all(f.regression for f in result.findings)

@@ -1,0 +1,63 @@
+"""Reduce a failing case to the smallest one that fails the same way."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Callable
+
+from .case import Case
+from .oracle import Verdict
+from .spec import Target
+
+
+def _smaller_values(current: int, lo: int) -> list[int]:
+    cands = {lo, lo + 1, current // 2, current - 1, current // 2 + 1}
+    # Also try nearby powers of two and "power of two plus one", the classic
+    # boundary on either side of a block size.
+    p = 1
+    while p < current:
+        cands.update({p, p + 1})
+        p *= 2
+    return sorted(c for c in cands if lo <= c < current)
+
+
+def shrink(
+    target: Target,
+    case: Case,
+    verdict: Verdict,
+    run: Callable[[Target, Case], Verdict],
+    max_attempts: int = 200,
+) -> tuple[Case, Verdict]:
+    """Greedy shrinking: keep any simplification that fails with the same kind."""
+    attempts = 0
+
+    def still_fails(candidate: Case) -> Verdict | None:
+        nonlocal attempts
+        attempts += 1
+        v = run(target, candidate)
+        return v if (not v.ok and v.kind == verdict.kind) else None
+
+    best, best_v = case, verdict
+    improved = True
+    while improved and attempts < max_attempts:
+        improved = False
+        # Simplify the environment first, then the sizes.
+        for simpler in (
+            replace(best, layout="contiguous") if best.layout != "contiguous" else None,
+            replace(best, values="normal") if best.values != "normal" else None,
+        ):
+            if simpler is not None and attempts < max_attempts:
+                v = still_fails(simpler)
+                if v:
+                    best, best_v, improved = simpler, v, True
+        for name in sorted(best.dims):
+            lo = target.dims[name].min
+            for value in _smaller_values(best.dims[name], lo):
+                if attempts >= max_attempts:
+                    break
+                cand = replace(best, dims={**best.dims, name: value})
+                v = still_fails(cand)
+                if v:
+                    best, best_v, improved = cand, v, True
+                    break
+    return best, best_v
