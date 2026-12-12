@@ -1,4 +1,4 @@
-"""Fill two gaps in Triton's CPU interpreter (TRITON_INTERPRET=1).
+"""Fill gaps in Triton's CPU interpreter (TRITON_INTERPRET=1).
 
 Checked on Triton 3.2 through 3.9, the interpreter
 
@@ -20,6 +20,36 @@ in this process only, and only when the interpreter is on:
   name instead of returning ``None``.
 - float arguments become fp32 scalars, as on the GPU.
 
+Two more gaps stop kernels before they launch:
+
+3. with no GPU, ``triton.runtime.driver.active`` raises "0 active drivers".
+   Libraries ask it for the target at import time (GemLite) or at launch (fla's
+   input guard, every multi-config ``@triton.autotune``).
+4. ``tl.range`` loop variables are Python ints, while compiled kernels get
+   int32 scalars. ``(k * BLOCK_K / group_size).to(tl.int32)`` then fails with
+   "'float' object has no attribute 'to'" (GemLite's GEMM kernels).
+5. float8 conversions (``x.to(tl.float8e4nv)``) are bit manipulations that
+   overflow 448 into 256 instead of saturating, turn NaN into 384, flush
+   values just above half the smallest subnormal to zero and round ties up.
+   Quantization kernels land on 448 exactly, so the first bug alone made
+   correct kernels look badly wrong. float32 -> bfloat16 casts truncate
+   instead of rounding to nearest even. Casts between bf16 and integers, and
+   ``tl.dot``, ``tl.fma`` and ``tl.atomic_add`` on bf16 operands, operate on the raw uint16 bits (patched with
+   the other bf16 fixes below). An fp16 ``tl.atomic_add`` whose sum
+   overflows raises OverflowError instead of storing inf.
+6. ``@triton.autotune`` benchmarks every config through the interpreter, which
+   takes minutes per new shape for kernels with dozens of configs.
+
+``install()`` converts to and from float8 (e4m3fn, e5m2) and down to
+bfloat16 with PyTorch as the GPU does (round to nearest even, saturate finite
+values to the largest float8, keep NaN), makes ``tl.range`` yield int32
+scalars (``tl.static_range`` stays Python ints, as on the GPU), sets a CPU
+driver that answers target and device-property queries when no real driver
+is active (and tells PyTorch's ``has_triton()`` that Triton works), and
+replaces autotune benchmarking with a stable hash of (config, tuning key).
+Each shape then runs one config, different shapes run different configs, and
+a replayed case picks the same config again.
+
 Call ``install()`` before the project's modules are imported, since they often
 bind libdevice functions at import time (``from ...libdevice import tanh``).
 """
@@ -27,6 +57,7 @@ bind libdevice functions at import time (``from ...libdevice import tanh``).
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -280,6 +311,224 @@ def _patch_bfloat16_math() -> None:
     reduce_cls.min_max, reduce_cls.sum = min_max, reduce_sum
     scan_cls.cumsum, scan_cls.cumprod = cumsum, cumprod
 
+    # Casts between bf16 and anything but fp32/fp16 (integers, fp64) ran
+    # numpy's astype on the raw bits, so int code 5 became bf16 bits 0x0005.
+    orig_cast = builder_cls.cast_impl
+
+    def cast_impl(self, src, dst_type):
+        src_ty, dst_ty = src.dtype.scalar, dst_type.scalar
+        if src_ty == dst_ty or tl.float32 in (src_ty, dst_ty) or (src_ty != bf16 and dst_ty != bf16):
+            return orig_cast(self, src, dst_type)
+        if src_ty == bf16:
+            data = to_f32(src).astype(interpreter._get_np_dtype(dst_type))
+            return interpreter.TensorHandle(data, dst_ty)
+        return interpreter.TensorHandle(from_f32(src.data.astype(np.float32)), bf16)
+
+    builder_cls.cast_impl = cast_impl
+    for name in ("create_si_to_fp", "create_ui_to_fp", "create_fp_to_si", "create_fp_to_ui", "create_fp_ext", "create_fp_trunc"):
+        setattr(builder_cls, name, lambda self, src, dst_type: self.cast_impl(src, dst_type))
+
+    # tl.dot multiplied the raw bf16 bits as integers.
+    orig_dot = builder_cls.create_dot
+
+    def create_dot(self, a, b, d, input_precision, max_num_imprecise_acc):
+        if a.dtype.scalar == bf16 or b.dtype.scalar == bf16:
+            a = interpreter.TensorHandle(to_f32(a), tl.float32) if a.dtype.scalar == bf16 else a
+            b = interpreter.TensorHandle(to_f32(b), tl.float32) if b.dtype.scalar == bf16 else b
+        return orig_dot(self, a, b, d, input_precision, max_num_imprecise_acc)
+
+    builder_cls.create_dot = create_dot
+
+    # tl.fma on bf16 multiplied and added the raw bits. One fp64 multiply-add
+    # then a single rounding to bf16 is exact enough (as for fp16 above).
+    orig_fma = builder_cls.create_fma
+
+    def create_fma(self, x, y, z):
+        if z.dtype.scalar == bf16:
+            xs, ys, zs = (to_f32(h).astype(np.float64) for h in (x, y, z))
+            return interpreter.TensorHandle(from_f32((xs * ys + zs).astype(np.float32)), bf16)
+        return orig_fma(self, x, y, z)
+
+    builder_cls.create_fma = create_fma
+
+    # Atomic adds: on bf16 the C++ helper adds raw bits as integers, and on
+    # fp16 it raises OverflowError when a sum overflows instead of storing
+    # inf as the GPU does. Emulate those element by element, in order.
+    import ctypes
+
+    orig_rmw = builder_cls.create_atomic_rmw
+
+    def emulated_add(ptr, val, mask, dtype):
+        addrs = np.broadcast_to(ptr.data, val.data.shape).reshape(-1)
+        vals = (to_f32(val) if dtype == bf16 else val.data.astype(np.float32)).reshape(-1)
+        live = np.broadcast_to(mask.data, val.data.shape).reshape(-1)
+        old = np.zeros(vals.shape, dtype=np.uint16)
+        for i in np.nonzero(live)[0]:
+            cell = ctypes.c_uint16.from_address(int(addrs[i]))
+            old[i] = cell.value
+            prev = np.array([cell.value], dtype=np.uint16)
+            prev_f32 = bits_to_f32(prev) if dtype == bf16 else prev.view(np.float16).astype(np.float32)
+            total = (prev_f32 + vals[i]).astype(np.float32)
+            with np.errstate(over="ignore"):
+                cell.value = int(from_f32(total)[0] if dtype == bf16 else total.astype(np.float16).view(np.uint16)[0])
+        out = old.reshape(val.data.shape)
+        return interpreter.TensorHandle(out if dtype == bf16 else out.view(np.float16), dtype)
+
+    def create_atomic_rmw(self, rmwOp, ptr, val, mask, sem, scope):
+        dtype = val.dtype.scalar
+        if rmwOp == interpreter._ir.ATOMIC_OP.FADD and dtype in (bf16, tl.float16):
+            # Always emulate fp16 too: the C++ helper has already applied the
+            # elements before the one that overflows when it raises.
+            return emulated_add(ptr, val, mask, dtype)
+        return orig_rmw(self, rmwOp, ptr, val, mask, sem, scope)
+
+    builder_cls.create_atomic_rmw = create_atomic_rmw
+
+
+class _InterpreterDriver:
+    """Stands in for the GPU driver when the interpreter runs without a GPU."""
+
+    def __init__(self):
+        from triton.backends.compiler import GPUTarget
+
+        # Backend "cpu", not "cuda": libraries that see a CUDA target go on to
+        # call torch.cuda (fla does at import time), which has no device here.
+        self._target = GPUTarget("cpu", 80, 32)
+        # Some libraries size their tiles from these (A100 values).
+        props = {
+            "max_shared_mem": 166912,
+            "max_num_regs": 65536,
+            "multiprocessor_count": 108,
+            "warpSize": 32,
+            "sm_clock_rate": 1410000,
+            "mem_clock_rate": 1215000,
+            "mem_bus_width": 5120,
+        }
+        self.utils = SimpleNamespace(get_device_properties=lambda device=0: dict(props))
+
+    @classmethod
+    def is_active(cls):
+        return True
+
+    def get_current_target(self):
+        return self._target
+
+    def get_active_torch_device(self):
+        return torch.device("cpu")
+
+    def get_current_device(self):
+        return 0
+
+    def get_current_stream(self, device=None):
+        return 0
+
+    def get_device_capability(self, device=None):
+        return (8, 0)
+
+    def get_device_interface(self):
+        return torch.cpu
+
+    def map_python_to_cpp_type(self, ty: str) -> str:
+        return ty
+
+    def get_benchmarker(self):
+        def bench(kernel_call, quantiles=None, **kwargs):
+            kernel_call()
+            return [0.0, 0.0, 0.0] if quantiles else 0.0
+
+        return bench
+
+    def get_empty_cache_for_benchmark(self):
+        return torch.empty(0)
+
+    def clear_cache(self, cache):
+        pass
+
+
+def _patch_driver() -> None:
+    from triton.backends import backends
+    from triton.runtime.driver import driver
+
+    if any(b.driver.is_active() for b in backends.values()):
+        return
+    driver.set_active(_InterpreterDriver())
+    # PyTorch reports Triton as unavailable without a GPU, and libraries
+    # (torchao among them) skip building their kernels when it does.
+    import torch.utils._triton as torch_triton
+
+    torch_triton.has_triton = lambda: True
+
+
+def _patch_float8() -> None:
+    import triton.language as tl
+    from triton._C.libtriton import ir
+    from triton.runtime import interpreter
+
+    original = interpreter._convert_float
+    fp8 = {tl.float8e4nv: torch.float8_e4m3fn, tl.float8e5: torch.float8_e5m2}
+    wide = {tl.float32: torch.float32, tl.float16: torch.float16, tl.bfloat16: torch.bfloat16}
+    bits = {torch.float32: torch.int32, torch.float16: torch.int16, torch.bfloat16: torch.int16, torch.float8_e4m3fn: torch.uint8, torch.float8_e5m2: torch.uint8}
+
+    def decode(data, dtype):
+        raw = torch.from_numpy(np.ascontiguousarray(data).copy()).view(bits[dtype])
+        return raw.view(dtype)
+
+    def encode(t):
+        out = t.view(bits[t.dtype]).numpy()
+        return out.view(getattr(np, f"uint{t.element_size() * 8}"))
+
+    def convert_float(input, input_dtype, output_dtype, rounding_mode):
+        rtz = rounding_mode is not None and rounding_mode == ir.ROUNDING_MODE.RTZ
+        if input_dtype in wide and output_dtype in fp8 and not rtz:
+            x = decode(input, wide[input_dtype]).float()
+            limit = torch.finfo(fp8[output_dtype]).max
+            # satfinite: finite and infinite values clamp to the largest float8, NaN stays NaN.
+            return encode(x.clamp(-limit, limit).to(fp8[output_dtype])).reshape(input.shape)
+        if input_dtype in wide and output_dtype in wide and output_dtype != input_dtype and not rtz:
+            # float32 -> bfloat16 truncated here; the GPU rounds to nearest even.
+            return encode(decode(input, wide[input_dtype]).to(wide[output_dtype])).reshape(input.shape)
+        if input_dtype in fp8 and output_dtype in wide:
+            x = decode(input, fp8[input_dtype])
+            return encode(x.to(wide[output_dtype])).reshape(input.shape)
+        return original(input, input_dtype, output_dtype, rounding_mode)
+
+    interpreter._convert_float = convert_float
+
+
+def _patch_range() -> None:
+    from triton.runtime import interpreter
+
+    original = interpreter._patch_lang_core
+
+    def patch_lang_core(lang, scope):
+        original(lang, scope)
+        static_range = lang.static_range
+
+        def tensor_range(*args, **kwargs):
+            # Same bounds as the interpreter's own range, but the induction
+            # variable is a scalar tensor, as in compiled code.
+            for i in static_range(*args, **kwargs):
+                yield interpreter._implicit_cvt(int(i))
+
+        scope.set_attr(lang, "range", tensor_range)
+
+    interpreter._patch_lang_core = patch_lang_core
+
+
+def _patch_autotune() -> None:
+    import zlib
+
+    from triton.runtime.autotuner import Autotuner
+
+    def _bench(self, *args, config, **meta):
+        # Stable across processes (unlike hash()), so replay picks the same config.
+        args = {**(self.nargs or {}), **meta}
+        key = tuple(args[k] for k in self.keys if k in args and not isinstance(args[k], torch.Tensor))
+        text = repr((sorted(config.all_kwargs().items()), key, self.base_fn.__name__))
+        return [float(zlib.crc32(text.encode()))] * 3
+
+    Autotuner._bench = _bench
+
 
 def install() -> bool:
     """Patch the interpreter if TRITON_INTERPRET=1. Returns whether it is active."""
@@ -290,5 +539,9 @@ def install() -> bool:
         _patch_libdevice()
         _patch_float_args()
         _patch_bfloat16_math()
+        _patch_float8()
+        _patch_range()
+        _patch_driver()
+        _patch_autotune()
         _installed = True
     return True

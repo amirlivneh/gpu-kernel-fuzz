@@ -12,6 +12,8 @@ SMALL_PRIMES = (3, 5, 7, 11, 13, 17, 31, 61, 127, 251, 509, 1021, 2039)
 
 def sample_dim(dim: Dim, rng: random.Random) -> int:
     """Pick a size, favouring edges where tiling and masking bugs live."""
+    if dim.choices:
+        return dim.snap(rng.choice(dim.choices))
     roll = rng.random()
     if roll < 0.15:
         value = rng.choice((dim.min, dim.min + 1, 1, 2))
@@ -30,8 +32,8 @@ def sample_case(target: Target, rng: random.Random) -> Case:
     # Shrink the largest dims until the case fits the element budget.
     while numel(target, dims) > target.max_numel:
         biggest = max(dims, key=lambda k: dims[k])
-        dims[biggest] = max(target.dims[biggest].min, dims[biggest] // 2)
-        if all(dims[k] == target.dims[k].min for k in dims):
+        dims[biggest] = target.dims[biggest].snap(dims[biggest] // 2)
+        if all(dims[k] == target.dims[k].lowest for k in dims):
             break
     layouts = ["contiguous", "padded"] if target.noncontiguous else ["contiguous"]
     return Case(
@@ -49,15 +51,20 @@ def _fit(target: Target, dims: dict[str, int], keep: str | None = None) -> dict[
     """Halve dims (the mutated one last) until the case fits the element budget."""
     while numel(target, dims) > target.max_numel:
         order = sorted(dims, key=lambda k: (k == keep, -dims[k]))
-        name = next((k for k in order if dims[k] > target.dims[k].min), None)
+        name = next((k for k in order if dims[k] > target.dims[k].lowest), None)
         if name is None:
             break
-        dims[name] = max(target.dims[name].min, dims[name] // 2)
+        dims[name] = target.dims[name].snap(dims[name] // 2)
     return dims
 
 
 def _mutate_dim(value: int, dim: Dim, rng: random.Random) -> int:
     """A size near `value`: one step, a doubling/halving, or a nearby block edge."""
+    if dim.choices:
+        ordered = sorted(dim.choices)
+        i = ordered.index(value) if value in ordered else 0
+        near = ordered[max(0, i - 1) : i + 2]
+        return dim.snap(rng.choice(near if rng.random() < 0.8 else ordered))
     p = 1
     while p < value:
         p *= 2

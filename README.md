@@ -51,6 +51,32 @@ save, and that is not a bug. Shrinking, the corpus and interpreter coverage
 treat backward targets like any other target, so their backward kernels show
 up in coverage and drop off the "never launched" list.
 
+### Quantized kernels
+
+Low-bit kernels are inexact by design, so their oracles separate the error the
+format allows from the error a bug adds (see `projects/torchao/targets.py`
+and `projects/gemlite/targets.py`):
+
+- **Quantized-weight matmuls** take the integer codes (`Tensor(...,
+  dtype=torch.uint8, int_range=(0, 16))`), scales and zero points as fuzzed
+  inputs, so the float64 reference dequantizes them exactly. What remains is
+  the kernel's own rounding (weights dequantized into fp16/bf16, fp32
+  accumulation), which grows with `sum_k |a_ik * w_kj|`, not with `|out|`.
+  `Target.atol_scale` returns that per output element and atol becomes a
+  per-unit roundoff budget.
+- **Quantizers** return what their output means: the dequantized tensor
+  (codes x scale), compared with the input to within half a float8 step
+  (2^-4 relative, or 2^-10 x the block scale for subnormal codes), and the
+  largest |code| per block, which must be the float8 maximum for any
+  non-zero block.
+- `values="sparse"` makes half the rows all zero (padding tokens, ReLU
+  outputs), which is where scale = amax / 448 divides by zero.
+- `Dim(choices=...)` keeps sizes that must be multiples of the group or block
+  size on legal values through sampling, mutation and shrinking.
+
+A result within tolerance of the dtype's overflow threshold may round to the
+largest finite value or to inf; either is accepted.
+
 Each finding is shrunk (fewer rows, shorter rows, contiguous layout, plainer
 values) until no smaller case fails the same way, and comes with a one-line
 `replay` command.
@@ -62,6 +88,8 @@ values) until no smaller case fails the same way, and comes with a one-line
 | `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) `main` | rms_norm, layer_norm, swiglu, geglu, softmax | yes |
 | `flash-linear-attention` | [fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention) `main` | l2norm, rms_norm, logsumexp | logsumexp only |
 | `flaggems` | [FlagOpen/FlagGems](https://github.com/FlagOpen/FlagGems) `master` | softmax, log_softmax, cumsum, rms_norm | GPU only |
+| `torchao` | [pytorch/ao](https://github.com/pytorch/ao) `main` | hqq_int4_mm (+ transposed), int8_mm, fp8_act_quant, fp8_act_quant_lhs, fp8_weight_quant_rhs, fp8_blockwise_gemm, fp8_gemm_1x128_128x128 | yes |
+| `gemlite` | [dropbox/gemlite](https://github.com/dropbox/gemlite) `master` | A16W1/2/4/8 gemm, gemm_splitk, gemv, gemv_splitk, gemv_revsplitk | yes |
 | `example-softmax` | (in this repo) | a correct Triton softmax and two seeded bugs | yes |
 
 ## Continuous fuzzing
@@ -129,8 +157,17 @@ The interpreter has gaps that make correct kernels crash or return garbage on
 CPU (checked on Triton 3.2 through 3.9): `triton.language.extra.libdevice`
 functions return `None`, Python float arguments are not turned into fp32
 scalars, and bfloat16 arithmetic, comparisons and reductions operate on the
-raw 16-bit patterns. `gpu_kernel_fuzz/interpreter_compat.py` patches these in
-the fuzzer's process before a project is loaded. libdevice functions are
+raw 16-bit patterns (as do bf16 `tl.dot`, `tl.fma`, `tl.atomic_add` and casts
+to and from integers). float8 casts overflow 448 into 256, turn NaN into 384
+and flush small values to zero; float32 to bfloat16 truncates. Without a GPU,
+`triton.runtime.driver.active` raises "0 active drivers", `tl.range` loop
+variables are Python ints rather than int32 scalars, and `@triton.autotune`
+benchmarks every config through the interpreter.
+`gpu_kernel_fuzz/interpreter_compat.py` patches these in the fuzzer's process
+before a project is loaded: casts go through PyTorch with the GPU's rounding
+and saturation, a CPU driver answers target and device-property queries, and autotune picks one
+config per tuning key from a stable hash, so different shapes exercise
+different configs and a replayed case gets the same one. libdevice functions are
 computed with PyTorch, so the GPU's lower-accuracy `fast_*` variants are not
 modeled.
 
@@ -193,7 +230,8 @@ Then add the project name to the matrix in `.github/workflows/fuzz.yml`.
 
 Useful `Target` options: `dtypes`, `tolerances` (per dtype `(atol, rtol)`),
 `params` (draws scalar arguments such as `eps`), `noncontiguous`,
-`check_determinism`, `mutates_inputs`, `max_numel`, and for backward
+`check_determinism`, `mutates_inputs`, `max_numel`, `values`, `atol_scale`,
+and for backward
 passes `backward`, `grad_inputs`, `grad_tolerances`, `mutates_grad_output`.
 
 ## Coverage feedback under the CPU interpreter
