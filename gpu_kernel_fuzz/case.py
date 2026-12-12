@@ -66,6 +66,13 @@ def _values(shape: tuple[int, ...], dist: str, gen: torch.Generator) -> torch.Te
         return torch.full(shape, float(torch.randn((), generator=gen)))
     if dist == "positive":
         return torch.rand(shape, generator=gen) + 0.1
+    if dist == "sparse":
+        vals = torch.randn(shape, generator=gen)
+        keep = torch.rand(shape, generator=gen) < 0.5
+        if len(shape) >= 2:
+            rows = torch.rand(shape[:-1] + (1,), generator=gen) < 0.5
+            keep = keep & rows
+        return vals * keep
     raise ValueError(f"unknown value distribution: {dist}")
 
 
@@ -81,8 +88,11 @@ def build_inputs(target: Target, case: Case, device: str) -> dict[str, torch.Ten
         if dtype.is_floating_point:
             vals = _values(shape, dist, gen)
         else:
-            hi = max(1, case.dims[arg.dims[-1]]) if arg.dims else 1
-            vals = torch.randint(0, hi, shape, generator=gen)
+            if arg.int_range is not None:
+                lo, hi = arg.int_range
+            else:
+                lo, hi = 0, max(1, case.dims[arg.dims[-1]]) if arg.dims else 1
+            vals = torch.randint(lo, hi, shape, generator=gen)
         if case.layout == "padded" and len(shape) >= 2:
             # Same logical tensor, but each row lives inside a wider buffer,
             # so row stride != row length. Catches kernels that assume

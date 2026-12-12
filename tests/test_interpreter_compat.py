@@ -63,6 +63,112 @@ def test_bfloat16_arithmetic_comparisons_and_reductions():
 
 
 @triton.jit
+def _cast_kernel(x_ptr, y_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    tl.store(y_ptr + offs, tl.load(x_ptr + offs).to(y_ptr.dtype.element_ty))
+
+
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_float8_casts_round_and_saturate_like_the_gpu(dtype):
+    big = torch.finfo(dtype).max
+    x = torch.tensor([0.0, 1.0625, 1.07, -2.7, 1e-3, big * 0.999, big * 1.2, -1e9, float("nan"), 0.017], dtype=torch.float32)
+    y = torch.empty(16, dtype=dtype)
+    xx = torch.zeros(16)
+    xx[: len(x)] = x
+    _cast_kernel[(1,)](xx, y, 16)
+    # Round to nearest even, saturate finite values (satfinite), keep NaN.
+    want = xx.clamp(-big, big).to(dtype)
+    torch.testing.assert_close(y.float(), want.float(), equal_nan=True, rtol=0, atol=0)
+    back = torch.empty(16)
+    _cast_kernel[(1,)](y, back, 16)
+    torch.testing.assert_close(back, y.float(), equal_nan=True, rtol=0, atol=0)
+
+
+def test_float32_to_bfloat16_rounds_to_nearest_even():
+    x = torch.tensor([1.0 + 2.0**-8 + 2.0**-12, 1.0 + 2.0**-9, -3.14159, 1e-3] * 4)
+    y = torch.empty(16, dtype=torch.bfloat16)
+    _cast_kernel[(1,)](x, y, 16)
+    torch.testing.assert_close(y, x.bfloat16(), rtol=0, atol=0)
+
+
+@triton.jit
+def _bf16_int_dot_fma_kernel(q_ptr, a_ptr, b_ptr, deq_ptr, dot_ptr, fma_ptr, N: tl.constexpr):
+    r = tl.arange(0, N)
+    q = tl.load(q_ptr + r)  # uint8 codes
+    tl.store(deq_ptr + r, q.to(tl.bfloat16) * 0.5)
+    a = tl.load(a_ptr + r[:, None] * N + r[None, :])
+    b = tl.load(b_ptr + r[:, None] * N + r[None, :])
+    tl.store(dot_ptr + r[:, None] * N + r[None, :], tl.dot(a, b))
+    tl.store(fma_ptr + r[:, None] * N + r[None, :], tl.fma(a, b, a))
+
+
+def test_bfloat16_int_casts_dot_and_fma():
+    n = 16
+    q = torch.arange(n, dtype=torch.uint8)
+    a = torch.randn(n, n).bfloat16()
+    b = torch.randn(n, n).bfloat16()
+    deq, dot = torch.empty(n, dtype=torch.bfloat16), torch.empty(n, n)
+    fma = torch.empty(n, n, dtype=torch.bfloat16)
+    _bf16_int_dot_fma_kernel[(1,)](q, a, b, deq, dot, fma, n)
+    torch.testing.assert_close(deq, (q.float() * 0.5).bfloat16())
+    torch.testing.assert_close(dot, a.float() @ b.float())
+    torch.testing.assert_close(fma, (a.double() * b.double() + a.double()).bfloat16())
+
+
+@triton.jit
+def _atomic_kernel(out_ptr, x_ptr, N: tl.constexpr):
+    r = tl.arange(0, N)
+    tl.atomic_add(out_ptr + r, tl.load(x_ptr + r))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_low_precision_atomic_add(dtype):
+    out = torch.tensor([1.0, 60000.0, -2.5, 0.0] * 4, dtype=dtype)
+    x = torch.tensor([0.5, 30000.0, 1.25, 3.0] * 4, dtype=dtype)
+    want = (out.float() + x.float()).to(dtype)  # 90000 overflows fp16 to inf
+    _atomic_kernel[(1,)](out, x, 16)
+    torch.testing.assert_close(out, want)
+
+
+@triton.jit
+def _range_kernel(out_ptr, N: tl.constexpr, STEP: tl.constexpr):
+    ratio: tl.constexpr = STEP / 4
+    for k in tl.range(N):
+        # k is an int32 scalar in compiled code, so this is an fp32 tensor.
+        tl.store(out_ptr + k, (k * ratio).to(tl.int32))
+
+
+def test_range_loop_variable_is_a_scalar_tensor():
+    out = torch.zeros(8, dtype=torch.int32)
+    _range_kernel[(1,)](out, 8, 2)
+    torch.testing.assert_close(out, (torch.arange(8) * 0.5).to(torch.int32))
+
+
+@triton.autotune(
+    configs=[triton.Config({"BLOCK": b}) for b in (16, 32, 64, 128)],
+    key=["N"],
+)
+@triton.jit
+def _tuned_kernel(x_ptr, y_ptr, N, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(y_ptr + offs, tl.load(x_ptr + offs, mask=offs < N) * 2, mask=offs < N)
+
+
+def test_autotune_picks_one_config_per_key_without_benchmarking():
+    from triton.runtime.driver import driver
+
+    driver.active.get_current_target()  # no "0 active drivers"
+    chosen = set()
+    for n in (100, 1000, 3000, 7, 513):
+        x = torch.randn(n)
+        y = torch.empty_like(x)
+        _tuned_kernel[lambda meta: (triton.cdiv(n, meta["BLOCK"]),)](x, y, n)
+        torch.testing.assert_close(y, x * 2)
+        chosen.add(_tuned_kernel.best_config.kwargs["BLOCK"])
+    assert len(chosen) > 1, "every shape got the same config"
+
+
+@triton.jit
 def _downcast_kernel(x_ptr, fp8_ptr, bf16_ptr, N: tl.constexpr):
     offs = tl.arange(0, N)
     x = tl.load(x_ptr + offs)

@@ -210,3 +210,67 @@ def test_backward_checks_grads_mutation_and_weight_grads():
     assert check(_torch_target("t", _ScaleInPlace.apply), case, "cpu").kind == "input_mutated"
     assert check(_torch_target("t", _ScaleGradInPlace.apply), case, "cpu").kind == "grad_output_mutated"
     assert check(_torch_target("t", _ScaleGradInPlace.apply, mutates_grad_output=True), case, "cpu").ok
+
+
+def _quant_target(**kw):
+    from gpu_kernel_fuzz import Dim, Target, Tensor
+
+    def kernel(x, q):
+        return x * q
+
+    return Target(
+        "quant",
+        kernel,
+        kernel,
+        [Tensor("x", ("M", "K")), Tensor("q", ("M", "K"), dtype=torch.uint8, int_range=(0, 16))],
+        {"M": Dim(min=1, max=64), "K": Dim(min=128, max=4096, choices=(128, 384, 1024, 4096))},
+        values=("normal", "sparse"),
+        max_numel=1 << 14,
+        **kw,
+    )
+
+
+def test_dim_choices_are_respected_by_sampling_mutation_and_shrinking():
+    import random
+
+    from gpu_kernel_fuzz.generate import mutate_case, sample_case
+    from gpu_kernel_fuzz.oracle import Verdict
+    from gpu_kernel_fuzz.shrink import shrink
+
+    t = _quant_target()
+    rng = random.Random(0)
+    allowed = set(t.dims["K"].choices)
+    for _ in range(200):
+        c = sample_case(t, rng)
+        assert c.dims["K"] in allowed
+        assert c.dims["M"] * c.dims["K"] <= t.max_numel or c.dims["K"] == 128
+        assert mutate_case(t, c, rng).dims["K"] in allowed
+        q = build_inputs(t, c, "cpu")["q"]
+        assert q.dtype == torch.uint8 and int(q.max()) < 16
+    big = Case("quant", {"M": 4, "K": 4096}, "float32", "normal", "contiguous", 1)
+    small, _ = shrink(t, big, Verdict(False, "numeric"), lambda tt, cc: Verdict(False, "numeric"))
+    assert small.dims["K"] == 128
+
+
+def test_sparse_values_include_all_zero_rows():
+    t = _quant_target()
+    zero_rows = 0
+    for seed in range(10):
+        x = build_inputs(t, Case("quant", {"M": 8, "K": 128}, "float32", "sparse", "contiguous", seed), "cpu")["x"]
+        zero_rows += int((x == 0).all(dim=1).sum())
+        assert (x == 0).float().mean() > 0.5
+    assert zero_rows > 0
+
+
+def test_atol_scale_tensor_and_overflow_edge():
+    ref = torch.tensor([1000.0, 1.0], dtype=torch.float64)
+    out = torch.tensor([1001.0, 1.0])
+    # Error 1 on the first element: allowed only where atol is scaled up.
+    assert compare(out, ref, 1e-3, 0.0, atol_scale=torch.tensor([2000.0, 1.0])) is None
+    assert compare(out, ref, 1e-3, 0.0, atol_scale=torch.tensor([1.0, 2000.0])) is not None
+    # 65519 rounds to 65504 in fp16, 65521 to inf; within tolerance either is fine.
+    for exact in (65519.0, 65521.0):
+        r = torch.tensor([exact], dtype=torch.float64)
+        assert compare(torch.tensor([65504.0]).half(), r, 0.0, 1e-3) is None
+        assert compare(torch.tensor([float("inf")]).half(), r, 0.0, 1e-3) is None
+    assert compare(torch.tensor([float("inf")]).half(), torch.tensor([40000.0], dtype=torch.float64), 0.0, 1e-3) is not None

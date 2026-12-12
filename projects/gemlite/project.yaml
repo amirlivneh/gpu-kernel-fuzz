@@ -1,0 +1,11 @@
+name: gemlite
+repo: https://github.com/dropbox/gemlite
+branch: master
+language: triton
+# GemLite queries the GPU at import time. targets.py stubs those queries on
+# CPU-only machines, so its Triton kernels run under Triton's interpreter.
+requires_gpu: false
+install:
+  - pip install tqdm
+  - pip install --no-deps "git+https://github.com/dropbox/gemlite@{commit}"
+targets: targets.py

@@ -28,6 +28,11 @@ DEFAULT_GRAD_TOLERANCES: dict[torch.dtype, tuple[float, float]] = {
 
 # Value distributions the generator knows how to produce.
 VALUE_DISTRIBUTIONS = ("normal", "small", "large", "mixed_scale", "constant")
+# Extra distributions a target or argument can opt into: "positive" (scales,
+# variances) and "sparse" (half the rows all zero, half the other elements
+# zero), which gives quantization kernels all-zero blocks, as padding tokens
+# and ReLU outputs do.
+EXTRA_VALUE_DISTRIBUTIONS = ("positive", "sparse")
 
 
 @dataclass(frozen=True)
@@ -41,6 +46,22 @@ class Dim:
     min: int = 1
     max: int = 2048
     hints: tuple[int, ...] = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
+    # If set, the only sizes this dim may take (for example group sizes, or
+    # a K that must be a multiple of the quantization group). Sampling,
+    # mutation, budget fitting and shrinking all stay on these values.
+    choices: Optional[tuple[int, ...]] = None
+
+    def snap(self, value: int) -> int:
+        """Clamp to [min, max]; with choices, the largest choice <= value (else the smallest)."""
+        value = max(self.min, min(self.max, value))
+        if self.choices:
+            below = [c for c in self.choices if c <= value]
+            return max(below) if below else min(self.choices)
+        return value
+
+    @property
+    def lowest(self) -> int:
+        return min(self.choices) if self.choices else self.min
 
 
 @dataclass(frozen=True)
@@ -55,6 +76,10 @@ class Tensor:
     # Value distribution override for this argument ("positive" is allowed
     # here for arguments such as variances or scales).
     values: Optional[str] = None
+    # For integer dtypes: values are drawn uniformly from [lo, hi). Default
+    # [0, size of the last dim), which suits indices. Quantized weights use
+    # e.g. (0, 16) for 4-bit codes or (-128, 128) for int8.
+    int_range: Optional[tuple[int, int]] = None
 
 
 @dataclass
@@ -103,6 +128,13 @@ class Target:
     mutates_grad_output: bool = False
     # "forward", or "backward" for targets made by backward_target().
     mode: str = "forward"
+    # Optional atol multiplier, atol_scale(**float64 inputs, **params) -> a
+    # float or a tensor broadcastable to the output. Matmul-like kernels
+    # round their products and partial sums, so their error grows with
+    # sum_k |a_ik| * |b_kj| rather than with |out|: return that, and set
+    # atol to the per-unit rounding the kernel is allowed (for example the
+    # compute dtype's epsilon when weights are dequantized into it).
+    atol_scale: Optional[Callable[..., Any]] = None
 
     def tolerance(self, dtype: torch.dtype) -> tuple[float, float]:
         if self.mode == "backward":

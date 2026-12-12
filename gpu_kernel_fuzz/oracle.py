@@ -44,20 +44,36 @@ def _bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
     return bool(same.all())
 
 
-def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float, atol_scale: float = 1.0) -> Optional[Verdict]:
+def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float, atol_scale: Any = 1.0) -> Optional[Verdict]:
     """Return a failing Verdict, or None if `out` matches `ref`.
 
-    atol is multiplied by atol_scale (used for gradients, see _check_backward).
+    atol is multiplied by atol_scale, a float or a tensor broadcastable to
+    `ref` (used for gradients, see _check_backward, and Target.atol_scale).
     """
     if tuple(out.shape) != tuple(ref.shape):
         return Verdict(False, "shape", f"got shape {tuple(out.shape)}, expected {tuple(ref.shape)}")
     o = out.detach().to("cpu", torch.float64)
     r = ref.detach().to("cpu")
+    exact = r.to(torch.float64)
+    if isinstance(atol_scale, torch.Tensor):
+        atol_scale = atol_scale.detach().to("cpu", torch.float64).expand(exact.shape)
     if out.dtype.is_floating_point and r.dtype.is_floating_point:
         # Round the exact answer to the output dtype first: a result too large
         # for float16 is correctly returned as inf, not a NaN/inf mismatch.
         r = r.to(out.dtype)
     r = r.to(torch.float64)
+    if out.dtype.is_floating_point and out.dtype != torch.float64:
+        # Near the overflow threshold a result within tolerance may round to
+        # the largest finite value or to inf; accept either.
+        fi = torch.finfo(out.dtype)
+        threshold = fi.max + fi.max / (2 - fi.eps) * fi.eps / 2
+        slack = atol * atol_scale + rtol * exact.abs()
+        edge = torch.isfinite(exact) & (exact.abs() + slack >= threshold) & (exact.abs() - slack < threshold)
+        if edge.any():
+            same_inf = torch.isinf(o) & (torch.sign(o) == torch.sign(exact))
+            close = torch.isfinite(o) & ((o - exact).abs() <= slack)
+            ok = edge & (same_inf | close)
+            o = torch.where(ok, r, o)
     nan_o, nan_r = torch.isnan(o), torch.isnan(r)
     inf_o, inf_r = torch.isinf(o), torch.isinf(r)
     if not torch.equal(nan_o, nan_r) or not torch.equal(inf_o, inf_r):
@@ -69,6 +85,8 @@ def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float, atol
     if not finite.any():
         return None
     err = (o - r).abs()[finite]
+    if isinstance(atol_scale, torch.Tensor):
+        atol_scale = atol_scale[finite]
     atol = atol * atol_scale
     allowed = atol + rtol * r.abs()[finite]
     bad = err > allowed
@@ -77,10 +95,14 @@ def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float, atol
         flat_idx = int(torch.nonzero(finite.flatten())[bad.nonzero()[0, 0]])
         idx = tuple(int(i) for i in torch.unravel_index(torch.tensor(flat_idx), r.shape))
         rel = (err / r.abs()[finite].clamp_min(1e-30)).max()
+        if isinstance(atol, torch.Tensor):
+            atol_desc = f"{float(atol[bad.nonzero()[0, 0]]):g} (scaled, at first bad index)"
+        else:
+            atol_desc = f"{atol:g}"
         return Verdict(
             False,
             "numeric",
-            f"{n_bad}/{err.numel()} elements outside atol={atol:g} rtol={rtol:g}; "
+            f"{n_bad}/{err.numel()} elements outside atol={atol_desc} rtol={rtol:g}; "
             f"max abs err {float(err.max()):.3g}; first bad index {idx}: "
             f"got {float(o[idx]):.6g}, expected {float(r[idx]):.6g}",
             {"max_abs_err": float(err.max()), "max_rel_err": float(rel), "bad_fraction": n_bad / err.numel()},
@@ -126,8 +148,12 @@ def _check(target: Target, case: Case, device: str, tracer) -> tuple[Verdict, se
         return Verdict(False, "shape", f"kernel returned {len(outs)} tensors, reference {len(refs)}"), features
 
     atol, rtol = target.tolerance(case.torch_dtype)
+    scales: Any = 1.0
+    if target.atol_scale is not None:
+        scales = target.atol_scale(**ref_inputs, **case.params)
     for i, (out, ref) in enumerate(zip(outs, refs)):
-        failure = compare(out, ref, atol, rtol)
+        scale = scales[i] if isinstance(scales, (tuple, list)) else scales
+        failure = compare(out, ref, atol, rtol, atol_scale=scale)
         if failure:
             if len(outs) > 1:
                 failure.detail = f"output {i}: {failure.detail}"
