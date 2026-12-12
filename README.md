@@ -59,7 +59,7 @@ values) until no smaller case fails the same way, and comes with a one-line
 
 | Project | Upstream | Targets | Runs on CPU runner |
 |---|---|---|---|
-| `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) `main` | rms_norm, layer_norm, swiglu, geglu, softmax | yes |
+| `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) `main` | rms_norm, layer_norm, swiglu, swiglu_fused_gate_up, geglu, softmax (each forward and backward) | yes |
 | `flash-linear-attention` | [fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention) `main` | l2norm, rms_norm, logsumexp | logsumexp only |
 | `flaggems` | [FlagOpen/FlagGems](https://github.com/FlagOpen/FlagGems) `master` | softmax, log_softmax, cumsum, rms_norm | GPU only |
 | `vllm` | [vllm-project/vllm](https://github.com/vllm-project/vllm) `main` | unified_attention, prefill_attention, merge_attn_states, fused_moe_gemm, per_token_quant_int8, per_token_group_quant_int8, triton_scaled_mm, awq_dequantize, awq_gemm | yes |
@@ -253,7 +253,9 @@ Half of the new cases are mutations of corpus cases (a dim moved by one,
 doubled, halved or snapped to a power-of-two edge; dtype, layout, values or
 params changed). The report lists coverage per target and any `@triton.jit`
 function, defined next to a kernel that ran, that never ran. That is how we
-found that Liger's multi-block softmax (rows over 65,536) was never exercised.
+found that Liger's multi-block softmax (rows over 65,536) and its fused
+gate-up SwiGLU (a separate API, used by the Megatron integration) were never
+exercised.
 
 `--feedback` picks the mode: `auto` (default: `interpreter` on CPU,
 `input-class` elsewhere), `interpreter` or `input-class`. To compare the two:
