@@ -238,13 +238,20 @@ def fp8_blockwise_gemm_scale(a, b, a_scale, b_scale):
     return _abs_mm(ea, eb.T)
 
 
+def _col_major(t):
+    # t.t().contiguous().t() keeps odd strides on size-1 dims (torch counts
+    # them as contiguous), which torchao's layout asserts reject.
+    out = torch.empty_strided(t.shape, (1, t.shape[0]), dtype=t.dtype, device=t.device)
+    return out.copy_(t)
+
+
 def fp8_gemm_1x128_128x128(a, b, a_scale, b_scale):
     # The training GEMM: a row-major (M, K), b column-major (K, N), and
     # column-major scale tensors, as torchao's quantizers produce them.
     a8 = _fp8(a).contiguous()
-    b8 = _fp8(b).t().contiguous().t()
-    a_s = a_scale[:, ::128].t().contiguous().t()
-    b_s = b_scale[::128, ::128].t().contiguous().t()
+    b8 = _col_major(_fp8(b))
+    a_s = _col_major(a_scale[:, ::128])
+    b_s = _col_major(b_scale[::128, ::128])
     return fp8_training.triton_fp8_gemm_1x128_128x128(a8, b8, a_s, b_s, 128, torch.float32)
 
 
