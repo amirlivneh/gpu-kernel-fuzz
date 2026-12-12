@@ -126,8 +126,23 @@ def _check(target: Target, case: Case, device: str, tracer) -> tuple[Verdict, se
         return Verdict(False, "shape", f"kernel returned {len(outs)} tensors, reference {len(refs)}"), features
 
     atol, rtol = target.tolerance(case.torch_dtype)
+    same_dtype_errs = None
+    scale = 1.0
+    if target.cancelling_forward:
+        scale = max([1.0] + [_max_finite(t) for t in refs] + [_max_finite(t) for t in ref_inputs.values() if t.dtype.is_floating_point])
     for i, (out, ref) in enumerate(zip(outs, refs)):
-        failure = compare(out, ref, atol, rtol)
+        failure = compare(out, ref, atol, rtol, atol_scale=scale)
+        if failure and failure.kind == "numeric" and target.cancelling_forward:
+            # Opt-in for kernels whose result cancels (e.g. RoPE's
+            # x0*cos - x1*sin): accept an error no worse than the reference
+            # evaluated by PyTorch in the case dtype, within a factor.
+            if same_dtype_errs is None:
+                same_dtype_errs = _same_dtype_forward_errors(target, case, refs)
+            limit = same_dtype_errs[i]
+            if limit is not None and failure.stats["max_abs_err"] <= SAME_DTYPE_ERROR_FACTOR * limit:
+                continue
+            if limit is not None:
+                failure.detail += f"; PyTorch in {case.dtype} is off by at most {limit:.3g}"
         if failure:
             if len(outs) > 1:
                 failure.detail = f"output {i}: {failure.detail}"
@@ -152,6 +167,29 @@ def _check(target: Target, case: Case, device: str, tracer) -> tuple[Verdict, se
                 return Verdict(False, "nondeterministic", f"output {i} differs between two runs on identical input"), features
 
     return Verdict(True), features
+
+
+def _max_finite(t: torch.Tensor) -> float:
+    t = t.detach().to("cpu", torch.float64).abs()
+    t = t[torch.isfinite(t)]
+    return float(t.max()) if t.numel() else 0.0
+
+
+def _same_dtype_forward_errors(target: Target, case: Case, refs) -> list[Optional[float]]:
+    """Max abs error, per output, of the reference run by PyTorch in the case dtype on CPU."""
+    try:
+        outs = _as_tuple(target.reference(**build_inputs(target, case, "cpu"), **case.params))
+    except Exception:  # noqa: BLE001
+        return [None] * len(refs)
+    errs: list[Optional[float]] = []
+    for o, r in zip(outs, refs):
+        finite = torch.isfinite(o) & torch.isfinite(r)
+        if o.shape != r.shape or not finite.any():
+            errs.append(None)
+            continue
+        errs.append(float((o.detach().to(torch.float64) - r)[finite].abs().max()))
+    errs += [None] * (len(refs) - len(errs))
+    return errs
 
 
 # --- Backward passes ---------------------------------------------------------
@@ -284,11 +322,6 @@ def _check_backward(target: Target, case: Case, device: str, tracer) -> tuple[Ve
     # Gradient elements are sums of products of upstream grads and saved
     # activations, which cancel. Measure atol against the largest finite
     # magnitude of the upstream grad and of the expected gradient.
-    def _max_finite(t):
-        t = t.detach().to("cpu", torch.float64).abs()
-        t = t[torch.isfinite(t)]
-        return float(t.max()) if t.numel() else 0.0
-
     upstream_scale = max([_max_finite(g) for g in upstream if g is not None] + [0.0])
     same_dtype_errs = None
     for i, (name, got, want) in enumerate(zip(names, grads, ref_grads)):

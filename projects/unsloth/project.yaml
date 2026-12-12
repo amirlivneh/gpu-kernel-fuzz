@@ -1,0 +1,13 @@
+name: unsloth
+repo: https://github.com/unslothai/unsloth
+branch: main
+language: triton
+# targets.py loads unsloth.kernels without the package __init__ (which needs a
+# GPU) and sets UNSLOTH_ALLOW_CPU=1, so the kernels run under Triton's
+# interpreter on a CPU runner.
+requires_gpu: false
+install:
+  - pip install --no-deps "git+https://github.com/unslothai/unsloth@{commit}" "git+https://github.com/unslothai/unsloth-zoo"
+  # rms_layernorm and cross_entropy_loss import transformers' Llama module.
+  - pip install transformers
+targets: targets.py

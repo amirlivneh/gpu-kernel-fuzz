@@ -53,7 +53,8 @@ class Tensor:
     # (for example int64 indices or a float32 weight).
     dtype: Optional[torch.dtype] = None
     # Value distribution override for this argument ("positive" is allowed
-    # here for arguments such as variances or scales).
+    # here for arguments such as variances or scales, "unit" for values in
+    # [-1, 1] such as RoPE cos/sin tables).
     values: Optional[str] = None
 
 
@@ -101,6 +102,11 @@ class Target:
     # Set when the backward is documented to overwrite the upstream gradient
     # buffer (some kernels reuse it to save memory).
     mutates_grad_output: bool = False
+    # For forward results that cancel (RoPE's x0*cos - x1*sin in fp16/bf16):
+    # scale atol by the largest input or expected magnitude, as gradients are,
+    # and also accept an error at most 2x that of `reference` run by PyTorch
+    # in the case dtype. Backward targets always do both.
+    cancelling_forward: bool = False
     # "forward", or "backward" for targets made by backward_target().
     mode: str = "forward"
 

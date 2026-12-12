@@ -210,3 +210,30 @@ def test_backward_checks_grads_mutation_and_weight_grads():
     assert check(_torch_target("t", _ScaleInPlace.apply), case, "cpu").kind == "input_mutated"
     assert check(_torch_target("t", _ScaleGradInPlace.apply), case, "cpu").kind == "grad_output_mutated"
     assert check(_torch_target("t", _ScaleGradInPlace.apply, mutates_grad_output=True), case, "cpu").ok
+
+
+def test_cancelling_forward_scales_atol_but_still_catches_bugs():
+    from gpu_kernel_fuzz import Dim, Target, Tensor
+
+    # x0*c - x1*s with each product rounded to fp16 first: correct, but off by
+    # more than a fixed atol when large terms cancel.
+    def rot(x0, x1, c, s):
+        return (x0 * c).to(x0.dtype) - (x1 * s).to(x0.dtype)
+
+    def ref(x0, x1, c, s):
+        return x0 * c - x1 * s
+
+    def wrong(x0, x1, c, s):
+        return rot(x0, x1, c, s) * 1.05
+
+    dims = {"M": Dim(1, 8), "N": Dim(1, 64)}
+    inputs = [Tensor("x0", ("M", "N")), Tensor("x1", ("M", "N")), Tensor("c", ("M", "N"), values="unit"), Tensor("s", ("M", "N"), values="unit")]
+
+    def run(fn, **kw):
+        t = Target("rot", fn, ref, inputs, dims, dtypes=[torch.float16], values=("large",), **kw)
+        cases = [Case("rot", {"M": 8, "N": 64}, "float16", "large", "contiguous", seed) for seed in range(20)]
+        return [check(t, c, DEVICE).ok for c in cases]
+
+    assert not all(run(rot))
+    assert all(run(rot, cancelling_forward=True))
+    assert not any(run(wrong, cancelling_forward=True))

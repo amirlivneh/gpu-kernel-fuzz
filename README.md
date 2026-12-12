@@ -51,6 +51,12 @@ save, and that is not a bug. Shrinking, the corpus and interpreter coverage
 treat backward targets like any other target, so their backward kernels show
 up in coverage and drop off the "never launched" list.
 
+A forward target whose result cancels by design, such as a RoPE rotation
+(`x0*cos - x1*sin`) in fp16 or bf16, can set `cancelling_forward=True`: its
+atol is then scaled by the largest input or expected magnitude, and an error
+at most 2x that of PyTorch evaluating the reference in the case dtype passes,
+as for gradients.
+
 Each finding is shrunk (fewer rows, shorter rows, contiguous layout, plainer
 values) until no smaller case fails the same way, and comes with a one-line
 `replay` command.
@@ -60,6 +66,7 @@ values) until no smaller case fails the same way, and comes with a one-line
 | Project | Upstream | Targets | Runs on CPU runner |
 |---|---|---|---|
 | `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) `main` | rms_norm, layer_norm, swiglu, geglu, softmax | yes |
+| `unsloth` | [unslothai/unsloth](https://github.com/unslothai/unsloth) `main` | rms_norm, gemma_rms_norm, layer_norm, add_rms_norm, swiglu, geglu_exact, geglu_approx, rope, rope_indexed, qk_norm_rope, cross_entropy | yes |
 | `flash-linear-attention` | [fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention) `main` | l2norm, rms_norm, logsumexp | logsumexp only |
 | `flaggems` | [FlagOpen/FlagGems](https://github.com/FlagOpen/FlagGems) `master` | softmax, log_softmax, cumsum, rms_norm | GPU only |
 | `example-softmax` | (in this repo) | a correct Triton softmax and two seeded bugs | yes |

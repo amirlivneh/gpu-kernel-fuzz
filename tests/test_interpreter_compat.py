@@ -38,6 +38,18 @@ def _bf16_kernel(x_ptr, y_ptr, out_ptr, red_ptr, N: tl.constexpr):
     tl.store(red_ptr + 2, tl.sum(x, 0).to(tl.bfloat16))
 
 
+@triton.jit
+def _bf16_cast_kernel(x_ptr, y_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    tl.store(y_ptr + offs, tl.load(x_ptr + offs).to(tl.bfloat16))
+
+
+@triton.jit
+def _bf16_fma_kernel(x_ptr, y_ptr, z_ptr, out_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    tl.store(out_ptr + offs, tl.fma(tl.load(x_ptr + offs), tl.load(y_ptr + offs), tl.load(z_ptr + offs)))
+
+
 def test_libdevice_functions_are_computed():
     x = torch.randn(16)
     y = torch.empty_like(x)
@@ -60,3 +72,18 @@ def test_bfloat16_arithmetic_comparisons_and_reductions():
     _bf16_kernel[(1,)](x, y, out, red, 4)
     torch.testing.assert_close(out, torch.where(x < y, -x * y, x + y))
     torch.testing.assert_close(red, torch.stack([x.max(), x.min(), x.float().sum().bfloat16()]))
+
+
+def test_bfloat16_fma():
+    x, y, z = (torch.randn(16).bfloat16() for _ in range(3))
+    out = torch.empty_like(x)
+    _bf16_fma_kernel[(1,)](x, y, z, out, 16)
+    torch.testing.assert_close(out, (x.double() * y.double() + z.double()).bfloat16())
+
+
+def test_float32_to_bfloat16_rounds_to_nearest_even():
+    # Values just below, at and above bf16 rounding boundaries, plus specials.
+    x = torch.tensor([22.9477, -22.8735, 1.00390625, 1.01171875, 3.3895e38, float("inf"), float("nan"), -0.0, 1e-40, -1.5, 0.0, 7.0, 1e-3, -3.14159, 2.0**-130, 65504.0])
+    y = torch.empty(x.shape, dtype=torch.bfloat16)
+    _bf16_cast_kernel[(1,)](x, y, x.numel())
+    torch.testing.assert_close(y, x.bfloat16(), equal_nan=True)

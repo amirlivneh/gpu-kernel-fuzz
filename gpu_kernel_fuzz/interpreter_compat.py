@@ -20,6 +20,10 @@ in this process only, and only when the interpreter is on:
   name instead of returning ``None``.
 - float arguments become fp32 scalars, as on the GPU.
 
+It also makes bf16 behave as on the GPU: arithmetic, comparisons, reductions,
+scans and ``tl.fma`` run in fp32 instead of on the raw uint16 bits, and fp32 to
+bf16 conversions round to nearest even instead of truncating.
+
 Call ``install()`` before the project's modules are imported, since they often
 bind libdevice functions at import time (``from ...libdevice import tanh``).
 """
@@ -202,6 +206,23 @@ def _patch_bfloat16_math() -> None:
     builder_cls = interpreter.InterpreterBuilder
     bf16 = tl.bfloat16
 
+    # fp32 -> bf16 conversions (``x.to(tl.bfloat16)``, stores into bf16
+    # pointers, and the arithmetic below) truncated the mantissa unless a
+    # rounding mode was given; the GPU rounds to nearest even. Truncating each
+    # step put bf16 results more than one ulp off (RoPE's bf16 fma path).
+    orig_convert = interpreter._convert_float
+
+    def convert_float(input, input_dtype, output_dtype, rounding_mode):
+        if input_dtype == tl.float32 and output_dtype == bf16 and rounding_mode != interpreter._ir.ROUNDING_MODE.RTZ:
+            bits = np.frombuffer(np.ascontiguousarray(input).tobytes(), dtype=np.uint32).astype(np.uint64)
+            rounded = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
+            nan = (bits & 0x7FFFFFFF) > 0x7F800000
+            rounded[nan] = ((bits[nan] >> 16) | 0x0040).astype(np.uint16)
+            return rounded.reshape(np.shape(input))
+        return orig_convert(input, input_dtype, output_dtype, rounding_mode)
+
+    interpreter._convert_float = convert_float
+
     def bits_to_f32(bits):
         bits = np.asarray(bits)
         return interpreter._convert_float(bits, bf16, tl.float32, None).view(np.float32).reshape(bits.shape)
@@ -236,6 +257,19 @@ def _patch_bfloat16_math() -> None:
         return orig_ternary(self, a, b, c, op)
 
     builder_cls.binary_op, builder_cls.unary_op, builder_cls.ternary_op = binary_op, unary_op, ternary_op
+
+    # tl.fma has its own builder method; on bf16 it multiplied the raw bits.
+    # Compute in float64 (exact for bf16 products) and round to bf16 once.
+    orig_fma = builder_cls.create_fma
+
+    def create_fma(self, x, y, z):
+        if z.dtype.scalar == bf16:
+            xs, ys, zs = np.broadcast_arrays(to_f32(x), to_f32(y), to_f32(z))
+            ret = xs.astype(np.float64) * ys + zs
+            return interpreter.TensorHandle(from_f32(ret.astype(np.float32)), bf16)
+        return orig_fma(self, x, y, z)
+
+    builder_cls.create_fma = create_fma
 
     # Reductions and scans with a numpy fast path (sum, min, max, argmin,
     # argmax, cumsum, cumprod) also see the raw bits. Accumulate in fp32 and

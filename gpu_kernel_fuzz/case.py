@@ -64,6 +64,8 @@ def _values(shape: tuple[int, ...], dist: str, gen: torch.Generator) -> torch.Te
         return base * scale
     if dist == "constant":
         return torch.full(shape, float(torch.randn((), generator=gen)))
+    if dist == "unit":
+        return torch.rand(shape, generator=gen) * 2.0 - 1.0
     if dist == "positive":
         return torch.rand(shape, generator=gen) + 0.1
     raise ValueError(f"unknown value distribution: {dist}")
