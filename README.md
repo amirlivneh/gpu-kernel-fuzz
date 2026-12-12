@@ -62,6 +62,8 @@ values) until no smaller case fails the same way, and comes with a one-line
 | `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) `main` | rms_norm, layer_norm, swiglu, geglu, softmax | yes |
 | `flash-linear-attention` | [fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention) `main` | l2norm, rms_norm, logsumexp | logsumexp only |
 | `flaggems` | [FlagOpen/FlagGems](https://github.com/FlagOpen/FlagGems) `master` | softmax, log_softmax, cumsum, rms_norm | GPU only |
+| `vllm` | [vllm-project/vllm](https://github.com/vllm-project/vllm) `main` | unified_attention, prefill_attention, merge_attn_states, fused_moe_gemm, per_token_quant_int8, per_token_group_quant_int8, triton_scaled_mm, awq_dequantize, awq_gemm | yes |
+| `sglang` | [sgl-project/sglang](https://github.com/sgl-project/sglang) `main` | decode_attention, prefill_attention, merge_state, fused_moe_gemm, moe_sum_reduce, per_token_quant_int8, per_token_group_quant_int8, per_token_group_quant_fp8 | yes |
 | `example-softmax` | (in this repo) | a correct Triton softmax and two seeded bugs | yes |
 
 ## Continuous fuzzing
@@ -128,8 +130,10 @@ sanitizer step is skipped.
 The interpreter has gaps that make correct kernels crash or return garbage on
 CPU (checked on Triton 3.2 through 3.9): `triton.language.extra.libdevice`
 functions return `None`, Python float arguments are not turned into fp32
-scalars, and bfloat16 arithmetic, comparisons and reductions operate on the
-raw 16-bit patterns. `gpu_kernel_fuzz/interpreter_compat.py` patches these in
+scalars, bfloat16 arithmetic, comparisons, reductions, `tl.dot` and casts
+from integer or fp16 types operate on the raw 16-bit patterns, and float
+downcasts truncate (fp32 to bf16) or round without carrying into the exponent
+(fp32 31.08 to fp8 e4m3 gave 16, not 32). `gpu_kernel_fuzz/interpreter_compat.py` patches these in
 the fuzzer's process before a project is loaded. libdevice functions are
 computed with PyTorch, so the GPU's lower-accuracy `fast_*` variants are not
 modeled.
@@ -190,6 +194,40 @@ TARGETS = [
 ```
 
 Then add the project name to the matrix in `.github/workflows/fuzz.yml`.
+
+### Kernels inside large packages
+
+Some kernels live in packages too heavy to install for fuzzing: vLLM and
+SGLang import CUDA extensions and their whole serving stack. Those projects
+fetch only the kernel files at the commit under test and load functions from
+them without importing the package:
+
+```yaml
+install:
+  - >-
+    gpu-kernel-fuzz fetch-sources https://github.com/org/big {commit} big
+    big/ops/attention.py big/ops/quant.py
+```
+
+```python
+from gpu_kernel_fuzz.upstream import Flags, load_functions, returns, source_dir
+
+_attn = load_functions(
+    source_dir("big") / "big/ops/attention.py",
+    ["attention_fwd"],
+    provide={"is_hip": returns(False), "envs": Flags()},
+)
+```
+
+`load_functions` executes only the top-level statements the requested names
+need (functions, constants, imports of torch/triton/stdlib), compiled with
+the upstream file name so tracebacks and interpreter coverage point at it.
+A name the code takes from the package itself must be passed in `provide`;
+the error lists every such name. Sources go to `$GKF_SOURCES` (default
+`~/.cache/gpu-kernel-fuzz/sources`). `gpu_kernel_fuzz.reference` has the
+float64 references and batch-metadata helpers (varlen splits, paged KV
+tables, MoE routing and block alignment, quantization step units) the vLLM
+and SGLang targets share.
 
 Useful `Target` options: `dtypes`, `tolerances` (per dtype `(atol, rtol)`),
 `params` (draws scalar arguments such as `eps`), `noncontiguous`,
