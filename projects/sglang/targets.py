@@ -374,7 +374,9 @@ TARGETS = [
         dtypes=ATTN_DTYPES,
         params=_moe_params,
         max_numel=1 << 18,
-        tolerances={torch.float32: (2e-3, 2e-3), torch.float16: (2e-3, 2e-2), torch.bfloat16: (2e-2, 3e-2)},
+        # Large inputs give dot products whose terms are ~1e4 but cancel; fp32
+        # accumulation (and TF32 on GPUs) is then off by ~1e-2 absolute.
+        tolerances={torch.float32: (2e-2, 2e-3), torch.float16: (2e-3, 2e-2), torch.bfloat16: (2e-2, 3e-2)},
         description="fused MoE expert GEMM (fused_moe_kernel) over block-aligned routed tokens",
     ),
     Target(
