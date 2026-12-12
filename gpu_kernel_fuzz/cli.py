@@ -235,6 +235,18 @@ def main(argv=None) -> int:
     p_replay.add_argument("--quiet", action="store_true")
     p_replay.set_defaults(func=cmd_replay)
 
+    p_fetch = sub.add_parser(
+        "fetch-sources",
+        help="check out selected files of an upstream repo at a commit (for projects that load kernels from source)",
+        add_help=False,
+    )
+    p_fetch.set_defaults(func=None)
+
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] == "fetch-sources":
+        from .upstream import main as fetch_main
+
+        return fetch_main(argv[1:])
     args = parser.parse_args(argv)
     try:
         return args.func(args)
