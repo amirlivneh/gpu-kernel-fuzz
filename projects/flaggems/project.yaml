@@ -8,3 +8,12 @@ requires_gpu: true
 install:
   - pip install --no-deps "git+https://github.com/FlagOpen/FlagGems@{commit}"
 targets: targets.py
+# Issue layout. The upstream bug report template
+# (.github/ISSUE_TEMPLATE/bug-report.yml) has one "Describe the bug" field
+# asking for a description, sample code and the full output.
+bug_report:
+  sections:
+    describe: Describe the bug
+    reproduce: Sample code to reproduce
+    expected: Expected behavior
+    environment: Environment

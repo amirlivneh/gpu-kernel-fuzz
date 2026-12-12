@@ -79,14 +79,21 @@ project it:
    7200 and 180 for a 2-hour run.
 5. Writes the report to the job summary and uploads it as an artifact.
 6. Opens an issue in this repository (label `fuzz-finding`) for each new
-   finding, one per (project, target, failure kind, layout), with the minimal
-   case, the upstream commit, a replay command and a link to the run. A
-   finding that already has an open issue only updates that issue's "Last
-   seen" line, so the 6-hourly runs do not pile up duplicates. Close an issue
-   as *completed* when the bug is fixed (it is reopened if the bug comes back)
-   or as *not planned* to stop tracking it. Issues are never filed upstream.
-   To preview locally: `gpu-kernel-fuzz file-issues out/findings.json --repo
-   OWNER/NAME --dry-run`.
+   finding, one per (project, target, failure kind, layout). Each issue is
+   written as a bug report the upstream project could receive: it follows the
+   project's own issue template (`bug_report` in `project.yaml`), states what
+   goes wrong in numbers (got vs. expected, and how far off PyTorch itself is
+   in the same dtype), and includes a standalone script that needs only
+   PyTorch and the project, together with that script's real output from the
+   run. Versions and the upstream commit follow; fuzzer details (case JSON,
+   first/last seen, run links) are in a collapsed section. Findings made on CPU
+   are marked as not yet confirmed on a GPU. A finding that already has an
+   open issue only updates that issue's "Last seen" line (and rewrites issues
+   written in an older layout), so the 6-hourly runs do not pile up
+   duplicates. Close an issue as *completed* when the bug is fixed (it is
+   reopened if the bug comes back) or as *not planned* to stop tracking it.
+   Issues are never filed upstream. To preview locally:
+   `gpu-kernel-fuzz file-issues out/findings.json --repo OWNER/NAME --dry-run`.
 7. Saves the grown corpus (`corpus/<project>/<target>.jsonl`) to the
    GitHub Actions cache, one entry per project per run; the next run restores
    the most recent one. Nothing is committed. A cache entry that goes unused
