@@ -132,7 +132,8 @@ def _api_name(fn_name: str, imports: dict, defs: dict) -> str:
     """The upstream function or class the kernel wrapper calls."""
     _, used_imports = _closure([fn_name], imports, defs)
     for name in used_imports:
-        if not imports[name][1].split(".")[0] in _GENERIC_MODULES and not imports[name][1].startswith("gpu_kernel_fuzz"):
+        root = imports[name][1].split(".")[0]
+        if root not in _GENERIC_MODULES and root not in sys.stdlib_module_names and root != "gpu_kernel_fuzz":
             return name
     return fn_name
 
