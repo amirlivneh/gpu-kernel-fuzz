@@ -125,7 +125,7 @@ _moe = _load(
     warn_if_moe_use_td_ineffective=returns(None),
 )
 
-TOKENS = Dim(min=1, max=512, hints=(1, 16, 31, 32, 33, 64, 128, 256))
+TOKENS = Dim(min=1, max=256, hints=(1, 16, 31, 32, 33, 64, 128, 256))
 HEADS_KV = Dim(min=1, max=8, hints=(1, 2, 4, 8))
 GROUP = Dim(min=1, max=8, hints=(1, 2, 4, 8))
 HEAD_DIM = Dim(min=1, max=256, hints=(16, 32, 64, 80, 96, 128, 256))

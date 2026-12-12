@@ -105,7 +105,7 @@ _moe = _load(
     scaled_fp8_quant=_unsupported("scaled_fp8_quant"),
 )
 
-TOKENS = Dim(min=1, max=512, hints=(1, 16, 63, 64, 65, 128, 256))
+TOKENS = Dim(min=1, max=256, hints=(1, 16, 63, 64, 65, 128, 256))
 HEADS_KV = Dim(min=1, max=8, hints=(1, 2, 4, 8))
 GROUP = Dim(min=1, max=8, hints=(1, 2, 4, 8))
 HEAD_DIM = Dim(min=1, max=256, hints=(16, 32, 64, 80, 96, 128, 256))
