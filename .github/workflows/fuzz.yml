@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [liger-kernel, flash-linear-attention, flaggems, torchao, gemlite]
+        project: [liger-kernel, flash-linear-attention, flaggems, vllm, sglang, torchao, gemlite]
     steps:
       - uses: actions/checkout@v4
 
