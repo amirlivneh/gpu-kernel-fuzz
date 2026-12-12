@@ -502,15 +502,24 @@ def awq_dequantize_ref(codes, zeros, scales):
     return _awq_weight(*_awq_operands(codes, zeros, scales))
 
 
+def _gemm_scale(x, w):
+    """max(1, max of |x| @ |w|): the largest sum of term magnitudes. Each
+    split-K partial is rounded to fp16, so errors scale with it."""
+    return max(1.0, float((x.detach().to("cpu", torch.float64).abs() @ w.cpu().abs()).max()))
+
+
 def awq_gemm(x, codes, zeros, scales, split_k_iters):
     x = x.reshape(x.shape[0], -1)
-    c, z, s, _ = _awq_operands(codes, zeros, scales)
+    c, z, s, group_size = _awq_operands(codes, zeros, scales)
     dev = x.device
-    return _awq.awq_gemm_triton(x, _awq_pack(c).to(dev), s.contiguous(), _awq_pack(z).to(dev), split_k_iters)
+    out = _awq.awq_gemm_triton(x, _awq_pack(c).to(dev), s.contiguous(), _awq_pack(z).to(dev), split_k_iters)
+    return out.to(torch.float64) / _gemm_scale(x, _awq_weight(c, z, s, group_size))
 
 
 def awq_gemm_ref(x, codes, zeros, scales, split_k_iters):
-    return x.reshape(x.shape[0], -1) @ _awq_weight(*_awq_operands(codes, zeros, scales))
+    x = x.reshape(x.shape[0], -1)
+    w = _awq_weight(*_awq_operands(codes, zeros, scales))
+    return (x @ w) / _gemm_scale(x, w)
 
 
 ROWS = Dim(min=1, max=64, hints=(1, 8, 16, 32, 64))
@@ -647,12 +656,12 @@ TARGETS = [
         # vLLM's AWQ supports fp16 activations only (tl.dot cannot accumulate into bf16).
         dtypes=[torch.float16],
         # Split-K partial sums are stored in fp16 before they are added, by
-        # design; with mixed_scale/large inputs that rounding (~1 on sums of
-        # ~1000) exceeds any useful fixed tolerance.
-        values=("normal", "small", "constant"),
+        # design, so outputs are compared relative to the largest sum of term
+        # magnitudes (see _gemm_scale). mixed_scale still cancels too much.
+        values=("normal", "small", "large", "constant"),
         params=_awq_params,
         max_numel=1 << 17,
-        tolerances={torch.float16: (2e-2, 2e-2)},
+        tolerances={torch.float16: (1e-2, 1e-2)},
         description="AWQ int4 weight GEMM with split-K",
     ),
 ]
