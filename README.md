@@ -2,6 +2,8 @@
 
 Continuous fuzzing for open-source GPU kernels, in the spirit of OSS-Fuzz.
 
+**[Corpus growth dashboard](https://amirlivneh.github.io/gpu-kernel-fuzz/)**: corpus, coverage, cases and findings per target, updated after every fuzz run.
+
 GPU kernels rarely crash when they are wrong. They return slightly wrong
 numbers, usually only for shapes nobody tested. Most kernel test suites run
 a few hand-picked shapes (often powers of two, always contiguous) through
@@ -104,8 +106,9 @@ up when it finishes), appends one record per target to a history kept in the
 Actions cache, and renders a self-contained page with
 `scripts/corpus-dashboard.py`. The latest numbers, with the change since each
 target's previous run, go to the job summary; the page is uploaded as the
-`corpus-dashboard` artifact (open `index.html`). To serve it on GitHub
-Pages, set Settings > Pages > Source to "GitHub Actions" and the repository
+`corpus-dashboard` artifact (open `index.html`) and published at
+https://amirlivneh.github.io/gpu-kernel-fuzz/. Publishing on GitHub
+Pages needs Settings > Pages > Source set to "GitHub Actions" and the repository
 variable `DASHBOARD_PAGES` to `true`.
 
 To build it locally (needs `gh` signed in):
