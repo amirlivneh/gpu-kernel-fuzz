@@ -12,7 +12,13 @@ from .runner import TargetResult
 
 
 def write_reports(
-    project: Project, results: list[TargetResult], out_dir: Path, device: str, upstream_commit: str = ""
+    project: Project,
+    results: list[TargetResult],
+    out_dir: Path,
+    device: str,
+    upstream_commit: str = "",
+    environment: dict | None = None,
+    bug_report: dict | None = None,
 ) -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     data = {
@@ -20,6 +26,8 @@ def write_reports(
         "repo": project.repo,
         "device": device,
         "upstream_commit": upstream_commit,
+        "environment": environment or {},
+        "bug_report": bug_report or {},
         "targets": [
             {
                 "target": r.target,

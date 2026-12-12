@@ -123,8 +123,41 @@ def cmd_run(args) -> int:
                             r.findings.append(Finding(r.target, f"sanitizer:{tool}", case, case, report, sanitizer=report))
                             print(f"  [{r.target}] sanitizer:{tool} dims={case.dims}")
 
+    meta = load_meta(args.project)
+    bug_report = meta.get("bug_report") or {}
+    packages: list[str] = []
+    by_name = {t.name: t for t in targets}
+    findings = [(by_name[r.target], f) for r in results for f in r.findings if r.target in by_name]
+    if findings:
+        from . import repro
+
+        print(f"writing standalone reproducers for {len(findings)} finding(s)")
+        for t, f in findings:
+            try:
+                res = repro.make_script(t, f.case, f.kind)
+                if not args.no_repro_run:
+                    repro.run_script(res, f.kind, *t.tolerance(f.case.torch_dtype))
+                f.api, f.repro, f.repro_output, f.repro_returncode, f.repro_stats = (
+                    res.api, res.script, res.output, res.returncode, res.stats
+                )
+                print(f"  [{t.name}] {f.kind}: reproducer {'reproduces' if res.reproduced else 'did not reproduce'}")
+                pkg = repro.api_package(t)
+                for dist in repro.distribution_of(pkg) if pkg else []:
+                    if dist not in packages:
+                        packages.append(dist)
+            except Exception as exc:  # noqa: BLE001 - a reproducer problem must not hide the finding
+                print(f"  [{t.name}] could not write a reproducer: {exc!r}", file=sys.stderr)
+    environment = {}
+    if findings:
+        from .repro import environment as collect_environment
+
+        environment = collect_environment(device, packages, bug_report.get("env_command", ""))
+
     errors = [r for r in results if r.error]
-    json_path, md_path = write_reports(project, results, Path(args.out), device, upstream_commit=args.upstream_commit)
+    json_path, md_path = write_reports(
+        project, results, Path(args.out), device, upstream_commit=args.upstream_commit,
+        environment=environment, bug_report=bug_report,
+    )
     total = sum(len(r.findings) for r in results)
     print(f"{total} finding(s). Report: {md_path}")
     if errors:
@@ -182,6 +215,7 @@ def main(argv=None) -> int:
         help="corpus feedback: interpreter code coverage (CPU only) or input class; auto picks interpreter on CPU",
     )
     p_run.add_argument("--sanitize", action="store_true", help="replay findings and sampled passing cases under compute-sanitizer")
+    p_run.add_argument("--no-repro-run", action="store_true", help="write reproducer scripts for findings without running them")
     p_run.set_defaults(func=cmd_run)
 
     p_show = sub.add_parser("show", help="print project.yaml as JSON, with {commit} filled in")
