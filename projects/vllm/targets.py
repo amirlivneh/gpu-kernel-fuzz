@@ -213,7 +213,7 @@ def prefill_attention(q, k, v, nseq, split_seed, causal, window, sinks):
         sliding_window_q=window or None,
         sinks=_sinks(q.shape[1], split_seed).to(dev) if sinks else None,
     )  # fmt: skip
-    return o
+    return ref.in_value_units(o, v)
 
 
 def _masked_attention(q, k, v, scale, mask, sink=None):
@@ -243,7 +243,7 @@ def prefill_attention_ref(q, k, v, nseq, split_seed, causal, window, sinks):
         kk = ref.expand_kv_heads(k[s0 : s0 + n], q.shape[1])
         vv = ref.expand_kv_heads(v[s0 : s0 + n], q.shape[1])
         out[s0 : s0 + n] = _masked_attention(q[s0 : s0 + n], kk, vv, q.shape[-1] ** -0.5, mask, sink)
-    return out
+    return ref.in_value_units(out, v)
 
 
 # --- unified paged attention ---------------------------------------------------------
@@ -309,7 +309,7 @@ def unified_attention(q, key_cache, value_cache, nseq, layout_seed, causal, wind
         D ** -0.5, causal, (window - 1, 0) if window else (-1, -1), table.to(dev), softcap,
         None, None, None, sinks=_sinks(H, layout_seed).to(dev) if sinks else None, **extra,
     )  # fmt: skip
-    return out
+    return ref.in_value_units(out, value_cache)
 
 
 def unified_attention_ref(q, key_cache, value_cache, nseq, layout_seed, causal, window, softcap, sinks, split_kv):
@@ -342,7 +342,7 @@ def unified_attention_ref(q, key_cache, value_cache, nseq, layout_seed, causal, 
             out[s0 : s0 + ql] = torch.einsum("hqk,khd->qhd", p, v)
         else:
             out[s0 : s0 + ql] = _masked_attention(qq, k, v, D**-0.5, mask, sink)
-    return out
+    return ref.in_value_units(out, value_cache)
 
 
 # --- fused MoE expert GEMM ------------------------------------------------------------

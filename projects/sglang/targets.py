@@ -24,8 +24,18 @@ from gpu_kernel_fuzz.upstream import Flags, load_functions, returns, source_dir
 
 OPS = source_dir("sglang") / "python" / "sglang" / "kernels" / "ops"
 
-# An sm_80-class NVIDIA GPU as far as the host code can tell.
-_ARCH = SimpleNamespace(props=SimpleNamespace(major=8, minor=0), num_sms=108)
+class _Arch:
+    """Stand-in for sglang.kernels.arch.current_arch(): an sm_80 NVIDIA GPU."""
+
+    props = SimpleNamespace(major=8, minor=0)
+    num_sms = 108
+    cuda = SimpleNamespace(capability=(8, 0))
+
+    def is_sm(self, major, minor=0):
+        return (major, minor) == (8, 0)
+
+
+_ARCH = _Arch()
 _PLATFORM = {
     "is_cuda": returns(True),
     "is_hip": returns(False),
@@ -156,13 +166,13 @@ def prefill_attention(q, k, v, nseq, split_seed, causal):
     b_len = torch.tensor(lengths, dtype=torch.int32, device=dev)
     o = torch.empty_like(q)
     _prefill.context_attention_fwd(q, k, v, o, b_start, b_len, max(lengths), is_causal=causal)
-    return o
+    return ref.in_value_units(o, v)
 
 
 def prefill_attention_ref(q, k, v, nseq, split_seed, causal):
     q = _q_heads(q)
     lengths = ref.split_lengths(q.shape[0], nseq, split_seed)
-    return ref.varlen_attention_ref(q, k, v, lengths, q.shape[-1] ** -0.5, causal)
+    return ref.in_value_units(ref.varlen_attention_ref(q, k, v, lengths, q.shape[-1] ** -0.5, causal), v)
 
 
 # --- paged decode attention (page size 1, split-KV) --------------------------------
@@ -197,7 +207,7 @@ def decode_attention(q, k_buffer, v_buffer, max_kv_splits, layout_seed, logit_ca
         q, k_buffer, v_buffer, o, kv_indptr, kv_indices, attn_logits, attn_lse,
         num_kv_splits, max_kv_splits, q.shape[-1] ** -0.5, 1.0, 1.0, logit_cap=logit_cap,
     )  # fmt: skip
-    return o
+    return ref.in_value_units(o, v_buffer)
 
 
 def decode_attention_ref(q, k_buffer, v_buffer, max_kv_splits, layout_seed, logit_cap):
@@ -215,7 +225,7 @@ def decode_attention_ref(q, k_buffer, v_buffer, max_kv_splits, layout_seed, logi
         if logit_cap > 0:
             scores = logit_cap * torch.tanh(scores / logit_cap)
         out[b] = torch.einsum("hk,khd->hd", torch.softmax(scores, -1), v)
-    return out
+    return ref.in_value_units(out, v_buffer)
 
 
 # --- fused MoE expert GEMM ---------------------------------------------------------

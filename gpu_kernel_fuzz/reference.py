@@ -76,6 +76,18 @@ def varlen_attention_ref(q, k, v, lengths: list[int], scale: float, causal: bool
     return out
 
 
+def in_value_units(out: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Attention output divided by max(1, max |v|), in float64.
+
+    An attention output is a weighted average of value rows, so its rounding
+    error scales with the value magnitudes, not with the (possibly cancelled)
+    output. Both the kernel and the reference side return this, so a fixed
+    tolerance means "relative to the largest value".
+    """
+    scale = max(1.0, float(v.detach().abs().max())) if v.numel() else 1.0
+    return out.to(torch.float64) / scale
+
+
 def merge_states_ref(prefix_out, prefix_lse, suffix_out, suffix_lse):
     """Combine two partial attention results over disjoint key sets.
 
