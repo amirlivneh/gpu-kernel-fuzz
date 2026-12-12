@@ -111,3 +111,13 @@ def test_dry_run_changes_nothing():
     gh = FakeGitHub()
     assert file_issues(_report(), gh, dry_run=True, log=lambda *_: None)["opened"]
     assert all(method == "GET" for method, _ in gh.calls)
+
+
+def test_repro_stats_without_values_still_files():
+    # A standalone reproducer that fails without exposing tensors yields {"kind": ...} only.
+    report = _report()
+    report["targets"][0]["findings"][0]["repro_stats"] = {"kind": "numeric"}
+    gh = FakeGitHub()
+    file_issues(report, gh)
+    assert len(gh.issues) == 1
+    assert "disagree with a float64 reference" in gh.issues[0]["body"]

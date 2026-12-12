@@ -155,7 +155,7 @@ def _summary(report: dict, finding: dict) -> list[str]:
     if kind in ("numeric", "nan_mismatch"):
         what = stats.get("what", "the output")
         what = f"the gradient of `{_grad_name(stats)}`" if _grad_name(stats) else ("the output" if what == "output 0" else what)
-        if stats:
+        if "got" in stats and "expected" in stats:
             idx = tuple(stats.get("index", ()))
             if kind == "numeric":
                 out.append(
