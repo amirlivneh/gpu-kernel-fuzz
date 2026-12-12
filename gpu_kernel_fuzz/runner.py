@@ -29,6 +29,13 @@ class Finding:
     sanitizer: Optional[str] = None
     regression: bool = False  # a corpus case that used to pass now fails
     dtypes: list[str] = field(default_factory=list)
+    # Standalone reproduction (see repro.py), filled in by `run` before the
+    # report is written.
+    api: str = ""
+    repro: str = ""
+    repro_output: str = ""
+    repro_returncode: Optional[int] = None
+    repro_stats: Optional[dict] = None
 
     @property
     def signature(self) -> tuple:

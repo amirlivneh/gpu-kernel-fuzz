@@ -1,0 +1,13 @@
+name: torchao
+repo: https://github.com/pytorch/ao
+branch: main
+language: triton
+# The targets are torchao's Triton low-bit kernels (int4 and int8 matmuls,
+# blockwise float8 quantization and GEMMs). They run under Triton's CPU
+# interpreter; USE_CPP=0 skips torchao's C++/CUDA extensions, which the
+# targets do not use.
+requires_gpu: false
+install:
+  - pip install setuptools wheel
+  - USE_CPP=0 pip install --no-build-isolation --no-deps "git+https://github.com/pytorch/ao@{commit}"
+targets: targets.py

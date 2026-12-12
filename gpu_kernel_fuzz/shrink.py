@@ -51,8 +51,12 @@ def shrink(
                 if v:
                     best, best_v, improved = simpler, v, True
         for name in sorted(best.dims):
-            lo = target.dims[name].min
-            for value in _smaller_values(best.dims[name], lo):
+            dim = target.dims[name]
+            if dim.choices:
+                values = sorted(c for c in dim.choices if c < best.dims[name])
+            else:
+                values = _smaller_values(best.dims[name], dim.min)
+            for value in values:
                 if attempts >= max_attempts:
                     break
                 cand = replace(best, dims={**best.dims, name: value})

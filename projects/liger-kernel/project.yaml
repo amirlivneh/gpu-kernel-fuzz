@@ -9,3 +9,11 @@ install:
   - pip install packaging
   - pip install --no-deps "git+https://github.com/linkedin/Liger-Kernel@{commit}"
 targets: targets.py
+# Issue layout, matching the upstream bug report template
+# (.github/ISSUE_TEMPLATE/bug_report.yaml).
+bug_report:
+  sections:
+    describe: "🐛 Describe the bug"
+    reproduce: Reproduce
+    environment: Versions
+  env_command: python -m liger_kernel.env_report

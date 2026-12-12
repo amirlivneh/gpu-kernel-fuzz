@@ -9,3 +9,11 @@ install:
   - pip install einops packaging "transformers>=5.6.2,<6"
   - pip install --no-deps "git+https://github.com/fla-org/flash-linear-attention@{commit}"
 targets: targets.py
+# Issue layout, matching the upstream bug report template
+# (.github/ISSUE_TEMPLATE/bug.yml).
+bug_report:
+  sections:
+    describe: Describe the Bug
+    reproduce: Steps to Reproduce the Bug
+    expected: Expected Behavior
+    environment: Environment Information

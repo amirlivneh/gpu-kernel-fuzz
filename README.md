@@ -51,11 +51,31 @@ save, and that is not a bug. Shrinking, the corpus and interpreter coverage
 treat backward targets like any other target, so their backward kernels show
 up in coverage and drop off the "never launched" list.
 
-A forward target whose result cancels by design, such as a RoPE rotation
-(`x0*cos - x1*sin`) in fp16 or bf16, can set `cancelling_forward=True`: its
-atol is then scaled by the largest input or expected magnitude, and an error
-at most 2x that of PyTorch evaluating the reference in the case dtype passes,
-as for gradients.
+### Quantized kernels
+
+Low-bit kernels are inexact by design, so their oracles separate the error the
+format allows from the error a bug adds (see `projects/torchao/targets.py`
+and `projects/gemlite/targets.py`):
+
+- **Quantized-weight matmuls** take the integer codes (`Tensor(...,
+  dtype=torch.uint8, int_range=(0, 16))`), scales and zero points as fuzzed
+  inputs, so the float64 reference dequantizes them exactly. What remains is
+  the kernel's own rounding (weights dequantized into fp16/bf16, fp32
+  accumulation), which grows with `sum_k |a_ik * w_kj|`, not with `|out|`.
+  `Target.atol_scale` returns that per output element and atol becomes a
+  per-unit roundoff budget.
+- **Quantizers** return what their output means: the dequantized tensor
+  (codes x scale), compared with the input to within half a float8 step
+  (2^-4 relative, or 2^-10 x the block scale for subnormal codes), and the
+  largest |code| per block, which must be the float8 maximum for any
+  non-zero block.
+- `values="sparse"` makes half the rows all zero (padding tokens, ReLU
+  outputs), which is where scale = amax / 448 divides by zero.
+- `Dim(choices=...)` keeps sizes that must be multiples of the group or block
+  size on legal values through sampling, mutation and shrinking.
+
+A result within tolerance of the dtype's overflow threshold may round to the
+largest finite value or to inf; either is accepted.
 
 Each finding is shrunk (fewer rows, shorter rows, contiguous layout, plainer
 values) until no smaller case fails the same way, and comes with a one-line
@@ -65,10 +85,14 @@ values) until no smaller case fails the same way, and comes with a one-line
 
 | Project | Upstream | Targets | Runs on CPU runner |
 |---|---|---|---|
-| `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) `main` | rms_norm, layer_norm, swiglu, geglu, softmax | yes |
+| `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) `main` | rms_norm, layer_norm, swiglu, swiglu_fused_gate_up, geglu, softmax (each forward and backward) | yes |
 | `unsloth` | [unslothai/unsloth](https://github.com/unslothai/unsloth) `main` | rms_norm, gemma_rms_norm, layer_norm, add_rms_norm, swiglu, geglu_exact, geglu_approx, rope, rope_indexed, qk_norm_rope, cross_entropy | yes |
 | `flash-linear-attention` | [fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention) `main` | l2norm, rms_norm, logsumexp | logsumexp only |
 | `flaggems` | [FlagOpen/FlagGems](https://github.com/FlagOpen/FlagGems) `master` | softmax, log_softmax, cumsum, rms_norm | GPU only |
+| `vllm` | [vllm-project/vllm](https://github.com/vllm-project/vllm) `main` | unified_attention, prefill_attention, merge_attn_states, fused_moe_gemm, per_token_quant_int8, per_token_group_quant_int8, triton_scaled_mm, awq_dequantize, awq_gemm | yes |
+| `sglang` | [sgl-project/sglang](https://github.com/sgl-project/sglang) `main` | decode_attention, prefill_attention, merge_state, fused_moe_gemm, moe_sum_reduce, per_token_quant_int8, per_token_group_quant_int8, per_token_group_quant_fp8 | yes |
+| `torchao` | [pytorch/ao](https://github.com/pytorch/ao) `main` | hqq_int4_mm (+ transposed), int8_mm, fp8_act_quant, fp8_act_quant_lhs, fp8_weight_quant_rhs, fp8_blockwise_gemm, fp8_gemm_1x128_128x128 | yes |
+| `gemlite` | [dropbox/gemlite](https://github.com/dropbox/gemlite) `master` | A16W1/2/4/8 gemm, gemm_splitk, gemv, gemv_splitk, gemv_revsplitk | yes |
 | `example-softmax` | (in this repo) | a correct Triton softmax and two seeded bugs | yes |
 
 ## Continuous fuzzing
@@ -86,14 +110,21 @@ project it:
    7200 and 180 for a 2-hour run.
 5. Writes the report to the job summary and uploads it as an artifact.
 6. Opens an issue in this repository (label `fuzz-finding`) for each new
-   finding, one per (project, target, failure kind, layout), with the minimal
-   case, the upstream commit, a replay command and a link to the run. A
-   finding that already has an open issue only updates that issue's "Last
-   seen" line, so the 6-hourly runs do not pile up duplicates. Close an issue
-   as *completed* when the bug is fixed (it is reopened if the bug comes back)
-   or as *not planned* to stop tracking it. Issues are never filed upstream.
-   To preview locally: `gpu-kernel-fuzz file-issues out/findings.json --repo
-   OWNER/NAME --dry-run`.
+   finding, one per (project, target, failure kind, layout). Each issue is
+   written as a bug report the upstream project could receive: it follows the
+   project's own issue template (`bug_report` in `project.yaml`), states what
+   goes wrong in numbers (got vs. expected, and how far off PyTorch itself is
+   in the same dtype), and includes a standalone script that needs only
+   PyTorch and the project, together with that script's real output from the
+   run. Versions and the upstream commit follow; fuzzer details (case JSON,
+   first/last seen, run links) are in a collapsed section. Findings made on CPU
+   are marked as not yet confirmed on a GPU. A finding that already has an
+   open issue only updates that issue's "Last seen" line (and rewrites issues
+   written in an older layout), so the 6-hourly runs do not pile up
+   duplicates. Close an issue as *completed* when the bug is fixed (it is
+   reopened if the bug comes back) or as *not planned* to stop tracking it.
+   Issues are never filed upstream. To preview locally:
+   `gpu-kernel-fuzz file-issues out/findings.json --repo OWNER/NAME --dry-run`.
 7. Saves the grown corpus (`corpus/<project>/<target>.jsonl`) to the
    GitHub Actions cache, one entry per project per run; the next run restores
    the most recent one. Nothing is committed. A cache entry that goes unused
@@ -135,9 +166,20 @@ sanitizer step is skipped.
 The interpreter has gaps that make correct kernels crash or return garbage on
 CPU (checked on Triton 3.2 through 3.9): `triton.language.extra.libdevice`
 functions return `None`, Python float arguments are not turned into fp32
-scalars, and bfloat16 arithmetic, comparisons and reductions operate on the
-raw 16-bit patterns. `gpu_kernel_fuzz/interpreter_compat.py` patches these in
-the fuzzer's process before a project is loaded. libdevice functions are
+scalars, bfloat16 arithmetic, comparisons, reductions, `tl.dot`, `tl.fma`,
+`tl.atomic_add` and casts from integer or fp16 types operate on the raw 16-bit
+patterns, and float downcasts truncate (fp32 to bf16) or round without
+carrying into the exponent (fp32 31.08 to fp8 e4m3 gave 16, not 32); float8
+casts also overflow 448 into 256 and turn NaN into 384. Without a GPU,
+`triton.runtime.driver.active` raises "0 active drivers", `tl.range` loop
+variables are Python ints rather than int32 scalars, and `@triton.autotune`
+benchmarks every config through the interpreter.
+`gpu_kernel_fuzz/interpreter_compat.py` patches these in the fuzzer's process
+before a project is loaded: casts go through PyTorch with the GPU's rounding
+and saturation, a CPU driver answers target and device-property queries, and
+autotune picks one config per tuning key from a stable hash, so different
+shapes exercise different configs and a replayed case gets the same one.
+libdevice functions are
 computed with PyTorch, so the GPU's lower-accuracy `fast_*` variants are not
 modeled.
 
@@ -198,9 +240,44 @@ TARGETS = [
 
 Then add the project name to the matrix in `.github/workflows/fuzz.yml`.
 
+### Kernels inside large packages
+
+Some kernels live in packages too heavy to install for fuzzing: vLLM and
+SGLang import CUDA extensions and their whole serving stack. Those projects
+fetch only the kernel files at the commit under test and load functions from
+them without importing the package:
+
+```yaml
+install:
+  - >-
+    gpu-kernel-fuzz fetch-sources https://github.com/org/big {commit} big
+    big/ops/attention.py big/ops/quant.py
+```
+
+```python
+from gpu_kernel_fuzz.upstream import Flags, load_functions, returns, source_dir
+
+_attn = load_functions(
+    source_dir("big") / "big/ops/attention.py",
+    ["attention_fwd"],
+    provide={"is_hip": returns(False), "envs": Flags()},
+)
+```
+
+`load_functions` executes only the top-level statements the requested names
+need (functions, constants, imports of torch/triton/stdlib), compiled with
+the upstream file name so tracebacks and interpreter coverage point at it.
+A name the code takes from the package itself must be passed in `provide`;
+the error lists every such name. Sources go to `$GKF_SOURCES` (default
+`~/.cache/gpu-kernel-fuzz/sources`). `gpu_kernel_fuzz.reference` has the
+float64 references and batch-metadata helpers (varlen splits, paged KV
+tables, MoE routing and block alignment, quantization step units) the vLLM
+and SGLang targets share.
+
 Useful `Target` options: `dtypes`, `tolerances` (per dtype `(atol, rtol)`),
 `params` (draws scalar arguments such as `eps`), `noncontiguous`,
-`check_determinism`, `mutates_inputs`, `max_numel`, and for backward
+`check_determinism`, `mutates_inputs`, `max_numel`, `values`, `atol_scale`,
+and for backward
 passes `backward`, `grad_inputs`, `grad_tolerances`, `mutates_grad_output`.
 
 ## Coverage feedback under the CPU interpreter
@@ -222,7 +299,9 @@ Half of the new cases are mutations of corpus cases (a dim moved by one,
 doubled, halved or snapped to a power-of-two edge; dtype, layout, values or
 params changed). The report lists coverage per target and any `@triton.jit`
 function, defined next to a kernel that ran, that never ran. That is how we
-found that Liger's multi-block softmax (rows over 65,536) was never exercised.
+found that Liger's multi-block softmax (rows over 65,536) and its fused
+gate-up SwiGLU (a separate API, used by the Megatron integration) were never
+exercised.
 
 `--feedback` picks the mode: `auto` (default: `interpreter` on CPU,
 `input-class` elsewhere), `interpreter` or `input-class`. To compare the two:

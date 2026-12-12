@@ -1,0 +1,21 @@
+name: vllm
+repo: https://github.com/vllm-project/vllm
+branch: main
+language: triton
+# vLLM is not installed: its package imports CUDA extensions and the whole
+# engine. The install step fetches only the kernel files that targets.py
+# loads (gpu_kernel_fuzz.upstream), at the commit under test.
+requires_gpu: false
+install:
+  - >-
+    gpu-kernel-fuzz fetch-sources https://github.com/vllm-project/vllm {commit} vllm
+    vllm/v1/attention/ops/triton_merge_attn_states.py
+    vllm/v1/attention/ops/triton_prefill_attention.py
+    vllm/v1/attention/ops/triton_unified_attention.py
+    vllm/v1/attention/ops/triton_attention_helpers.py
+    vllm/v1/kv_cache_interface.py
+    vllm/model_executor/layers/quantization/utils/int8_utils.py
+    vllm/model_executor/layers/quantization/compressed_tensors/triton_scaled_mm.py
+    vllm/model_executor/layers/quantization/awq_triton.py
+    vllm/model_executor/layers/fused_moe/fused_moe.py
+targets: targets.py

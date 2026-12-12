@@ -27,3 +27,8 @@ jobs:
         run: pytest -q
       - name: Fuzz the correct example kernel, forward and backward
         run: gpu-kernel-fuzz run projects/example-softmax --target softmax --target softmax-backward --iterations 100 --device cpu
+      - name: Fuzz Liger's fused gate-up SwiGLU on the CPU interpreter, forward and backward
+        run: |
+          pip install packaging
+          pip install --no-deps "git+https://github.com/linkedin/Liger-Kernel@main"
+          gpu-kernel-fuzz run projects/liger-kernel --target swiglu_fused_gate_up --target swiglu_fused_gate_up-backward --iterations 40 --device cpu

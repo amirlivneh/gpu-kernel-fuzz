@@ -250,6 +250,12 @@ def _pos_seed(rng):
     return {"pos_seed": rng.randrange(1 << 31)}
 
 
+def _magnitude(**kw):
+    # RoPE's x0*cos - x1*sin cancels: in fp16/bf16 each rounded product is off
+    # by up to half an ulp of max|x|, whatever |out| is. Scale atol by that.
+    return max([1.0] + [float(v.abs().max()) for v in kw.values() if torch.is_tensor(v) and v.is_floating_point() and v.numel()])
+
+
 # --- Fused per-head RMSNorm + RoPE (Qwen3 / Gemma3 style q_norm, k_norm) ---------
 # The fused kernel needs a power-of-two head_dim in [16, 1024]; the target cuts
 # head_dim down to one (both sides see the same slice).
@@ -373,7 +379,7 @@ TARGETS = [
     Target("swiglu", swiglu, swiglu_ref, [Tensor("e", ROW_N), Tensor("g", ROW_N)], DIMS, **GATED),
     Target("geglu_exact", geglu_exact, geglu_exact_ref, [Tensor("e", ROW_N), Tensor("g", ROW_N)], DIMS, **GATED),
     Target("geglu_approx", geglu_approx, geglu_approx_ref, [Tensor("e", ROW_N), Tensor("g", ROW_N)], DIMS, **GATED),
-    Target("rope", rope, rope_ref, QK_INPUTS, BHSD, backward=True, grad_inputs=("Q", "Kt"), cancelling_forward=True),
+    Target("rope", rope, rope_ref, QK_INPUTS, BHSD, backward=True, grad_inputs=("Q", "Kt"), atol_scale=_magnitude),
     Target(
         "rope_indexed",
         rope_indexed,
@@ -383,7 +389,7 @@ TARGETS = [
         params=_pos_seed,
         backward=True,
         grad_inputs=("Q", "Kt"),
-        cancelling_forward=True,
+        atol_scale=_magnitude,
     ),
     Target(
         "qk_norm_rope",
@@ -396,7 +402,7 @@ TARGETS = [
         backward=True,
         # Unsloth only fuses frozen norm weights (it falls back otherwise).
         grad_inputs=("Q", "Kt"),
-        cancelling_forward=True,
+        atol_scale=_magnitude,
     ),
     Target(
         "cross_entropy",

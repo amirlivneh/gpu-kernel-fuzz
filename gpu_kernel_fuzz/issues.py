@@ -27,7 +27,7 @@ from typing import Callable, Optional
 LABEL = "fuzz-finding"
 MARKER = "gpu-kernel-fuzz-signature"
 _MARKER_RE = re.compile(r"<!-- " + MARKER + r": (.+?) -->")
-_LAST_SEEN_RE = re.compile(r"^Last seen: .*$", re.MULTILINE)
+_LAST_SEEN_RE = re.compile(r"^(- )?Last seen: .*$", re.MULTILINE)
 
 Api = Callable[[str, str, Optional[dict]], object]
 
@@ -55,8 +55,178 @@ def signature(project: str, finding: dict) -> str:
     return f"{project}|{finding['target']}|{finding['kind']}|{case['layout']}"
 
 
+# Bump when the issue layout changes: open issues in an older layout are
+# rewritten in place the next time their finding is seen.
+FORMAT_VERSION = 2
+_FORMAT_RE = re.compile(r"<!-- gpu-kernel-fuzz-format: (\d+) -->")
+_FIRST_SEEN_RE = re.compile(r"^First seen: (.*?)(?:, device `[^`]*`)?$", re.MULTILINE)
+
+# Section headings, matched to each project's bug report template
+# (bug_report.sections in project.yaml) so a report can be filed upstream
+# as-is after review.
+DEFAULT_SECTIONS = {
+    "describe": "Describe the bug",
+    "reproduce": "Reproduce",
+    "expected": "Expected behavior",
+    "environment": "Environment",
+}
+
+FUZZER_URL = "https://github.com/amirlivneh/gpu-kernel-fuzz"
+
+
+def _is_backward(finding: dict) -> bool:
+    return finding["target"].endswith("-backward")
+
+
+def _api(finding: dict) -> str:
+    return finding.get("api") or finding["target"].removesuffix("-backward")
+
+
+def _stats(finding: dict) -> dict:
+    return finding.get("repro_stats") or {}
+
+
+def _grad_name(stats: dict) -> str:
+    what = stats.get("what", "")
+    return what.split()[-1] if what.startswith("grad of") else ""
+
+
+def _input_desc(finding: dict) -> str:
+    """'a 2x1 float16 non-contiguous' style description of the minimal input."""
+    case = finding["case"]
+    dims = "x".join(str(v) for v in case["dims"].values())
+    layout = " non-contiguous (row-padded)" if case["layout"] == "padded" else ""
+    return f"{dims} {case['dtype']}{layout}"
+
+
+def _dtype_phrase(finding: dict) -> str:
+    dtypes = finding.get("dtypes") or [finding["case"]["dtype"]]
+    return "/".join(dtypes)
+
+
 def title(project: str, finding: dict) -> str:
-    return f"{project}: {finding['target']} {finding['kind']} ({finding['case']['layout']} layout)"
+    api, kind, stats = f"`{_api(finding)}`", finding["kind"], _stats(finding)
+    bwd = _is_backward(finding)
+    layout = " with non-contiguous input" if finding["case"]["layout"] == "padded" else ""
+    dt = _dtype_phrase(finding)
+    grad = _grad_name(stats)
+    if kind == "numeric":
+        text = (f"{api} backward returns an incorrect gradient" + (f" for `{grad}`" if grad else "") + f" ({dt}){layout}"
+                if bwd else f"{api} returns incorrect values ({dt}){layout}")
+    elif kind == "nan_mismatch":
+        got = stats.get("got")
+        what = f"{got:g}" if isinstance(got, float) else "NaN/inf"
+        text = (f"{api} backward returns {what}" + (f" in the gradient of `{grad}`" if grad else "") + f" where the exact value is finite ({dt})"
+                if bwd else f"{api} returns {what} where the exact value is finite ({dt}){layout}")
+    elif kind == "input_mutated":
+        changed = stats.get("changed") or []
+        names = ", ".join(f"`{n}`" for n in changed) or "its inputs"
+        text = f"{api} " + ("forward+backward " if bwd else "") + f"overwrites {names} in place"
+    elif kind == "grad_output_mutated":
+        text = f"{api} backward overwrites the incoming gradient (grad_output) in place"
+    elif kind == "nondeterministic":
+        text = f"{api} " + ("backward " if bwd else "") + "gives different results for identical calls"
+    elif kind == "exception":
+        exc = _exception_name(finding)
+        text = f"{api} " + ("backward " if bwd else "") + f"raises {exc or 'an exception'} on {_input_desc(finding)} input"
+    elif kind == "shape":
+        text = f"{api} returns an output of the wrong shape{layout}"
+    elif kind.startswith("sanitizer:"):
+        text = f"compute-sanitizer {kind.split(':', 1)[1]} reports errors in {api}"
+    else:
+        text = f"{api}: {kind}{layout}"
+    return f"[{project}] {text}"
+
+
+def _exception_name(finding: dict) -> str:
+    text = finding.get("repro_output") or finding.get("detail") or ""
+    m = re.findall(r"^(\w+(?:Error|Exception)\b)", text, re.MULTILINE)
+    return m[-1] if m else ""
+
+
+def _summary(report: dict, finding: dict) -> list[str]:
+    """The 'describe the bug' paragraph: what goes wrong, in numbers."""
+    api, kind, stats = f"`{_api(finding)}`", finding["kind"], _stats(finding)
+    bwd = _is_backward(finding)
+    inp = _input_desc(finding)
+    dt = finding["case"]["dtype"]
+    call = f"Running forward and backward through {api}" if bwd else f"Calling {api}"
+    out: list[str] = []
+    if kind in ("numeric", "nan_mismatch"):
+        what = stats.get("what", "the output")
+        what = f"the gradient of `{_grad_name(stats)}`" if _grad_name(stats) else ("the output" if what == "output 0" else what)
+        if stats:
+            idx = tuple(stats.get("index", ()))
+            if kind == "numeric":
+                out.append(
+                    f"{call} on a {inp} input gives wrong values in {what}: {stats.get('bad', '?')} of "
+                    f"{stats.get('numel', '?')} elements are outside tolerance. The worst is at index `{idx}`: "
+                    f"got `{stats['got']:.6g}`, expected `{stats['expected']:.6g}` "
+                    f"(abs error `{stats.get('max_abs_err', 0):.3g}`)."
+                )
+            else:
+                out.append(
+                    f"{call} on a {inp} input returns `{stats['got']:g}` in {what} at index `{idx}`, "
+                    f"where the exact value is `{stats['expected']:.6g}`, which is finite in {dt}."
+                )
+            eager = stats.get("eager_max_abs_err")
+            ref = "PyTorch's own autograd through the reference" if bwd else "the PyTorch reference"
+            if kind == "nan_mismatch" and stats.get("eager_nonfinite_too"):
+                out.append(
+                    f"**Possibly not a bug:** {ref} computed in {dt} is also non-finite at that index, "
+                    f"so this may be inherent {dt} overflow rather than a kernel defect."
+                )
+            elif eager is not None and kind == "numeric":
+                kerr = stats.get("max_abs_err", 0.0)
+                if eager * 2 <= kerr:
+                    out.append(f"For scale, {ref} computed in {dt} is off by at most `{eager:.3g}`, "
+                               f"so this is more than ordinary {dt} rounding.")
+                else:
+                    out.append(f"**Possibly not a bug:** {ref} computed in {dt} is off by up to `{eager:.3g}`, "
+                               f"comparable to this error, so this may be ordinary {dt} rounding.")
+        else:
+            out.append(f"{call} on a {inp} input gives results that disagree with a float64 reference.")
+    elif kind == "input_mutated":
+        names = ", ".join(f"`{n}`" for n in stats.get("changed") or []) or "its input tensors"
+        out.append(f"{call} on a {inp} input modifies {names} in place. Callers do not expect "
+                   + ("a backward pass" if bwd else "a functional call") + " to change their tensors, "
+                   "and the inputs may still be in use elsewhere (for example, saved for another op's backward).")
+    elif kind == "grad_output_mutated":
+        out.append(f"The backward pass of {api} on a {inp} input overwrites the incoming gradient buffer in place, "
+                   "which corrupts it for any other consumer of that gradient.")
+    elif kind == "nondeterministic":
+        out.append(f"{call} twice on identical {inp} inputs gives bitwise different results.")
+    elif kind == "exception":
+        exc = _exception_name(finding)
+        out.append(f"{call} on a {inp} input raises {('`' + exc + '`') if exc else 'an exception'}, "
+                   "while the PyTorch reference accepts the same input. The traceback is in the output below.")
+    elif kind == "shape":
+        out.append(f"{call} on a {inp} input returns an output of the wrong shape.")
+    elif kind.startswith("sanitizer:"):
+        out.append(f"NVIDIA compute-sanitizer ({kind.split(':', 1)[1]}) reports errors when {api} runs on a {inp} input.")
+    dtypes = [d for d in finding.get("dtypes") or [] if d != dt]
+    if dtypes:
+        out.append(f"The same failure also shows with {', '.join(dtypes)} inputs.")
+    if finding.get("regression"):
+        out.append("This input used to pass at an earlier upstream commit, so this is a regression.")
+    return out
+
+
+def _expected(finding: dict) -> str:
+    kind, bwd = finding["kind"], _is_backward(finding)
+    if kind in ("numeric", "nan_mismatch", "shape"):
+        what = "gradients" if bwd else "output"
+        return (f"The {what} should match a float64 PyTorch reference within the usual "
+                f"{finding['case']['dtype']} tolerance, as the PyTorch reference in that dtype does.")
+    if kind == "input_mutated":
+        return "The input tensors should be unchanged after the call."
+    if kind == "grad_output_mutated":
+        return "The incoming gradient should be unchanged after the backward pass."
+    if kind == "nondeterministic":
+        return "Two calls on identical inputs should return identical results."
+    if kind == "exception":
+        return "The call should succeed (the PyTorch reference handles this input), or reject it with a clear error."
+    return "No errors."
 
 
 def _commit_link(repo: str, commit: str) -> str:
@@ -67,49 +237,111 @@ def _commit_link(repo: str, commit: str) -> str:
     return f"`{commit}`"
 
 
-def _last_seen(report: dict, run_url: str) -> str:
+def _seen(report: dict, run_url: str) -> str:
     run = f"[run]({run_url})" if run_url else "local run"
-    return f"Last seen: {run} at upstream commit {_commit_link(report.get('repo', ''), report.get('upstream_commit', ''))}"
+    return f"{run} at upstream commit {_commit_link(report.get('repo', ''), report.get('upstream_commit', ''))}"
 
 
-def body(report: dict, finding: dict, run_url: str) -> str:
+def _last_seen(report: dict, run_url: str) -> str:
+    return f"Last seen: {_seen(report, run_url)}"
+
+
+def _environment(report: dict) -> list[str]:
+    env = report.get("environment") or {}
+    commit = report.get("upstream_commit", "")
+    lines = []
+    for dist, ver in (env.get("packages") or {}).items():
+        lines.append(f"- {dist}: {ver}" + (f" (commit {_commit_link(report.get('repo', ''), commit)})" if commit else ""))
+    if not env.get("packages") and commit:
+        lines.append(f"- {report['project']}: commit {_commit_link(report.get('repo', ''), commit)}")
+    for key, label in (("torch", "PyTorch"), ("triton", "Triton"), ("python", "Python"), ("device", "Device"), ("os", "OS")):
+        if env.get(key):
+            lines.append(f"- {label}: {env[key]}")
+    if not env.get("device") and report.get("device"):
+        lines.append(f"- Device: {report['device']}")
+    if env.get("env_report"):
+        cmd = (report.get("bug_report") or {}).get("env_command", "")
+        lines += ["", f"<details><summary>Output of <code>{cmd}</code></summary>", "", "```", env["env_report"], "```", "", "</details>"]
+    return lines
+
+
+def body(report: dict, finding: dict, run_url: str, first_seen: str = "") -> str:
     project, case = report["project"], finding["case"]
-    params = f", params `{case['params']}`" if case.get("params") else ""
-    case_json = json.dumps(case, sort_keys=True)
-    name = f"[{project}]({report['repo']})" if report.get("repo") else f"`{project}`"
+    cfg = report.get("bug_report") or {}
+    sections = {**DEFAULT_SECTIONS, **(cfg.get("sections") or {})}
+    on_cpu = not str(report.get("device", "")).startswith("cuda")
     lines = [
         f"<!-- {MARKER}: {signature(project, finding)} -->",
-        f"The continuous fuzzer found a **{finding['kind']}** failure in `{finding['target']}` "
-        f"of {name}." + (" This case used to pass (regression)." if finding.get("regression") else ""),
+        f"<!-- gpu-kernel-fuzz-format: {FORMAT_VERSION} -->",
+        f"> Found by [gpu-kernel-fuzz]({FUZZER_URL}), a continuous fuzzer for GPU kernels. This report follows "
+        f"{project}'s bug report template so it can be filed upstream after review; it has not been filed upstream.",
+    ]
+    if on_cpu:
+        lines += [
+            ">",
+            "> **Not yet confirmed on a GPU.** Found and reproduced on CPU with Triton's interpreter "
+            "(`TRITON_INTERPRET=1`, with gpu-kernel-fuzz's shims for libdevice functions and float arguments, "
+            "which the interpreter lacks). Run the script below on a GPU before reporting upstream.",
+        ]
+    custom = cfg.get("sections") or {}
+    # Templates without an "expected" field get the expectation in the description.
+    expected_section = "expected" in custom or not custom
+    lines += ["", f"### {sections['describe']}", "", "\n\n".join(_summary(report, finding))]
+    if not expected_section:
+        lines += ["", f"**Expected:** {_expected(finding)}"]
+    lines += ["", f"### {sections['reproduce']}", ""]
+    if finding.get("repro"):
+        reproduced = finding.get("repro_returncode") not in (None, 0) and finding.get("repro_stats") is not None
+        lines += [
+            f"Standalone script; it needs only PyTorch and {project}, and fails with an `AssertionError` when the bug shows. "
+            "Without a GPU, run it with `TRITON_INTERPRET=1`.",
+            "",
+            "```python",
+            finding["repro"].rstrip(),
+            "```",
+            "",
+        ]
+        if finding.get("repro_output"):
+            where = "a GPU" if not on_cpu else "CPU with Triton's interpreter"
+            status = "Output" if reproduced else "Output (**this run did not reproduce the failure**; see the fuzzer details)"
+            lines += [f"{status}, on {where}:", "", "```", finding["repro_output"].rstrip(), "```"]
+    else:
+        lines += ["```sh", f"gpu-kernel-fuzz replay projects/{project} --case {shlex.quote(json.dumps(case, sort_keys=True))}", "```"]
+    if finding.get("sanitizer"):
+        lines += ["", "Compute Sanitizer:", "", "```", finding["sanitizer"].strip(), "```"]
+    if expected_section:
+        lines += ["", f"### {sections['expected']}", "", _expected(finding)]
+    lines += ["", f"### {sections['environment']}", "", *_environment(report)]
+
+    case_json = json.dumps(case, sort_keys=True)
+    first = first_seen or _seen(report, run_url)
+    lines += [
         "",
-        f"First seen: {'[run](' + run_url + ')' if run_url else 'local run'} at upstream commit "
-        f"{_commit_link(report.get('repo', ''), report.get('upstream_commit', ''))}, device `{report.get('device', '')}`",
-        _last_seen(report, run_url),
+        "<details><summary>Fuzzer details</summary>",
         "",
-        "## Minimal case",
+        f"- Target: `{finding['target']}`, failure kind: `{finding['kind']}`, layout: `{case['layout']}`",
+        f"- First seen: {first}",
+        "- " + _last_seen(report, run_url),
+        f"- Seen {finding.get('hits', 1)} time(s) after shrinking, in dtypes "
+        f"{', '.join(f'`{d}`' for d in finding.get('dtypes') or [case['dtype']])}; "
+        f"original case dims `{finding['original']['dims']}`, minimized to `{case['dims']}`",
         "",
-        f"dims `{case['dims']}`, dtype `{case['dtype']}`, layout `{case['layout']}`, values `{case['values']}`{params}",
-        "",
-        f"Seen {finding.get('hits', 1)} time(s) after shrinking, in dtypes "
-        f"{', '.join(f'`{d}`' for d in finding.get('dtypes') or [case['dtype']])}. "
-        f"Original case dims: `{finding['original']['dims']}`.",
+        "Fuzzer verdict:",
         "",
         "```",
         (finding.get("detail") or "").strip(),
         "```",
         "",
-    ]
-    if finding.get("sanitizer"):
-        lines += ["## Compute Sanitizer", "", "```", finding["sanitizer"].strip(), "```", ""]
-    lines += [
-        "## Reproduce",
+        "Replay with the fuzzer:",
         "",
         "```sh",
         f"gpu-kernel-fuzz replay projects/{project} --case {shlex.quote(case_json)}",
         "```",
         "",
-        "Opened automatically by the continuous-fuzzing workflow. Close it as *completed* once fixed "
+        "Opened automatically by the continuous-fuzzing workflow. Close as *completed* once fixed "
         "(it is reopened if the bug comes back) or as *not planned* to stop tracking it.",
+        "",
+        "</details>",
     ]
     return "\n".join(lines)
 
@@ -170,19 +402,28 @@ def file_issues(report: dict, api: Api, run_url: str = "", dry_run: bool = False
             done["skipped"].append(sig)
             log(f"skip: #{num} was closed as not planned ({sig})")
             continue
-        new_body = _LAST_SEEN_RE.sub(lambda _: _last_seen(report, run_url), issue.get("body") or "", count=1)
+        old_body = issue.get("body") or ""
+        fmt = _FORMAT_RE.search(old_body)
+        upgrade = not fmt or int(fmt.group(1)) < FORMAT_VERSION
+        if upgrade:
+            # Older layout: rewrite title and body, keeping when it was first seen.
+            m = _FIRST_SEEN_RE.search(old_body)
+            new_body = body(report, f, run_url, first_seen=m.group(1) if m else "")
+        else:
+            new_body = _LAST_SEEN_RE.sub(lambda mm: (mm.group(1) or "") + _last_seen(report, run_url), old_body, count=1)
+        new_title = title(project, f) if upgrade else issue.get("title")
         if issue["state"] == "closed":
             done["reopened"].append(sig)
             log(f"reopen: #{num} ({sig})")
             if not dry_run:
-                api("PATCH", f"issues/{num}", {"state": "open", "body": new_body})
-                api("POST", f"issues/{num}/comments", {"body": "The fuzzer hit this again after it was closed.\n\n" + body(report, f, run_url).split("\n", 1)[1]})
+                api("PATCH", f"issues/{num}", {"state": "open", "body": new_body, "title": new_title})
+                api("POST", f"issues/{num}/comments", {"body": f"The fuzzer hit this again after it was closed, at {_seen(report, run_url)}. The description above is updated with the latest reproducer and its output."})
             issue["state"] = "open"
         else:
             done["updated"].append(sig)
-            log(f"known: #{num} ({sig}), updating last seen")
-            if not dry_run and new_body != issue.get("body"):
-                api("PATCH", f"issues/{num}", {"body": new_body})
+            log(f"known: #{num} ({sig}), " + ("rewriting in the current format" if upgrade else "updating last seen"))
+            if not dry_run and (new_body != old_body or new_title != issue.get("title")):
+                api("PATCH", f"issues/{num}", {"body": new_body, "title": new_title})
         issue["body"] = new_body
     return done
 

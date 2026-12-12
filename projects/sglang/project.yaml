@@ -1,0 +1,20 @@
+name: sglang
+repo: https://github.com/sgl-project/sglang
+branch: main
+language: triton
+# SGLang is not installed: its package imports CUDA extensions and the whole
+# serving runtime. The install step fetches only the kernel files that
+# targets.py loads (gpu_kernel_fuzz.upstream), at the commit under test.
+requires_gpu: false
+install:
+  - >-
+    gpu-kernel-fuzz fetch-sources https://github.com/sgl-project/sglang {commit} sglang
+    python/sglang/kernels/ops/attention/merge_state.py
+    python/sglang/kernels/ops/attention/prefill_attention.py
+    python/sglang/kernels/ops/attention/decode_attention.py
+    python/sglang/kernels/ops/quantization/int8_kernel.py
+    python/sglang/kernels/ops/quantization/fp8_kernel.py
+    python/sglang/kernels/ops/quantization/fp8_utils.py
+    python/sglang/kernels/ops/moe/fused_moe_triton_kernels.py
+    python/sglang/kernels/numerics.py
+targets: targets.py

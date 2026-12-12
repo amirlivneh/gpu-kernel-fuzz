@@ -13,6 +13,7 @@ from liger_kernel.transformers.functional import (
     liger_softmax,
     liger_swiglu,
 )
+from liger_kernel.megatron import LigerMegatronSwiGLU
 
 from gpu_kernel_fuzz import Dim, Target, Tensor
 
@@ -21,6 +22,9 @@ HIDDEN = Dim(min=1, max=8192)
 # Liger's softmax switches to a multi-block kernel above 65536 columns
 # (MAX_FUSED_SIZE); interpreter coverage showed that kernel never ran with
 # HIDDEN alone.
+# The fused gate-up kernel takes one [tokens, 2 * ffn] buffer and uses a
+# single block per row, so ffn may go up to MAX_FUSED_SIZE (65536).
+FFN = Dim(min=1, max=65536, hints=(16, 64, 256, 1024, 4096, 8192, 16384, 32768, 65536))
 SOFTMAX_COLS = Dim(min=1, max=262144, hints=(16, 64, 256, 1024, 4096, 8192, 65536, 131072, 196608))
 
 
@@ -52,6 +56,34 @@ def swiglu(a, b):
 
 
 def swiglu_ref(a, b):
+    return F.silu(a) * b
+
+
+# Fused gate-up SwiGLU (LigerFusedGateUpSiLUMulFunction), reached through its
+# public Megatron module. Gate and up are generated separately and
+# concatenated into the fused buffer, so autograd splits the gradient back.
+# Params cover the module's options and the fused buffer's layout: in_place
+# backward (gradient written over the saved activation), 3D
+# [seq, batch, 2 * ffn] input, and a row-padded (non-contiguous) buffer.
+def _fused_gate_up_params(rng):
+    return {
+        "in_place": rng.choice([False, True]),
+        "three_d": rng.choice([False, True]),
+        "pad": rng.choice([0, 0, 1, 7]),
+    }
+
+
+def swiglu_fused_gate_up(a, b, in_place, three_d, pad):
+    y = torch.cat([a, b], dim=-1)
+    if pad:
+        y = F.pad(y, (0, pad))[:, : y.shape[-1]]
+    if three_d:
+        y = y.view(1, *y.shape) if y.is_contiguous() else y.unsqueeze(0)
+    out = LigerMegatronSwiGLU(in_place=in_place)(y)
+    return out.reshape(a.shape)
+
+
+def swiglu_fused_gate_up_ref(a, b, in_place, three_d, pad):
     return F.silu(a) * b
 
 
@@ -87,6 +119,15 @@ TARGETS = [
         backward=True,
     ),
     Target("swiglu", swiglu, swiglu_ref, [Tensor("a", ROW_N), Tensor("b", ROW_N)], DIMS, backward=True),
+    Target(
+        "swiglu_fused_gate_up",
+        swiglu_fused_gate_up,
+        swiglu_fused_gate_up_ref,
+        [Tensor("a", ROW_N), Tensor("b", ROW_N)],
+        {"M": ROWS, "N": FFN},
+        params=_fused_gate_up_params,
+        backward=True,
+    ),
     Target(
         "geglu",
         geglu,
