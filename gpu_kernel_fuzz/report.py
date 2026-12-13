@@ -91,8 +91,7 @@ def write_reports(
                 f"## {r.target}: {f.kind} #{i}" + (" (regression)" if f.regression else ""),
                 "",
                 f"Minimal case: dims `{f.case.dims}`, dtype `{f.case.dtype}`, layout `{f.case.layout}`, "
-                f"values `{f.case.values}`" + (f", params `{f.case.params}`" if f.case.params else "")
-                + (f", autotune seed `{f.case.tune}`" if f.case.tune is not None else ""),
+                f"values `{f.case.values}`" + (f", params `{f.case.params}`" if f.case.params else ""),
                 "",
                 f"Seen {f.hits} time(s) after shrinking, in dtypes {', '.join(f'`{d}`' for d in f.dtypes)}. "
                 f"Original case dims: `{f.original.dims}`.",
