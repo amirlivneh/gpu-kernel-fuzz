@@ -102,6 +102,17 @@ def cmd_run(args) -> int:
         if not targets and args.allow_skip:
             print("no CPU-capable targets; skipping")
             return 0
+    if args.shard:
+        # CI splits a project's targets over several jobs: shard I of N takes
+        # every Nth target, starting at the Ith (0-based).
+        index, count = (int(x) for x in args.shard.split("/"))
+        if not 0 <= index < count:
+            print(f"bad --shard {args.shard}: want I/N with 0 <= I < N", file=sys.stderr)
+            return 2
+        targets = targets[index::count]
+        if not targets and args.allow_skip:
+            print(f"shard {args.shard} has no targets; skipping")
+            return 0
     if not targets:
         print("no matching targets", file=sys.stderr)
         return 2
@@ -251,6 +262,7 @@ def main(argv=None) -> int:
     p_run.add_argument("--seconds", type=float, default=None, help="time budget per target")
     p_run.add_argument("--total-seconds", type=float, default=None, help="wall-clock time budget for the whole project, split evenly over its targets and --jobs (overrides --seconds)")
     p_run.add_argument("--seed", type=int, default=0)
+    p_run.add_argument("--shard", default="", help="I/N: fuzz only every Nth target, starting at the Ith (0-based), e.g. 1/3")
     p_run.add_argument(
         "--jobs", type=int, default=1,
         help="fuzz this many targets at once, one process each (0 = one per CPU core; default 1)",
