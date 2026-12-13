@@ -25,6 +25,22 @@ def _prepare(device: str) -> None:
         os.environ.setdefault("TRITON_INTERPRET", "1")
 
 
+def _fuzz_one(target_name: str, a: dict):
+    """Fuzz one target in a worker process (``run --jobs``)."""
+    from .corpus import Corpus
+    from .project import load_project
+    from .runner import fuzz_target
+
+    _prepare(a["device"])
+    project = load_project(a["project"])
+    target = next(t for t in project.targets if t.name == target_name)
+    corpus = Corpus(Path(a["corpus"]) if a["corpus"] else None, project.name, target.name)
+    return fuzz_target(
+        target, a["device"], iterations=a["iterations"], seconds=a["seconds"], seed=a["seed"], corpus=corpus,
+        feedback=a["feedback"],
+    )
+
+
 def cmd_list(args) -> int:
     from .project import load_project
 
@@ -84,19 +100,44 @@ def cmd_run(args) -> int:
         print("no matching targets", file=sys.stderr)
         return 2
 
+    jobs = max(1, min(args.jobs or os.cpu_count() or 1, len(targets)))
     seconds = args.seconds
     if args.total_seconds is not None:
-        # Split one budget over the targets that run on this device.
-        seconds = args.total_seconds / len(targets)
-    print(f"fuzzing {project.name} on {device}: {len(targets)} target(s), seed {args.seed}" + (f", {seconds:.0f}s per target" if seconds else ""))
+        # Split one wall-clock budget over the targets that run on this
+        # device; with parallel jobs, targets run in ceil(n / jobs) rounds.
+        seconds = args.total_seconds / -(-len(targets) // jobs)
+    print(
+        f"fuzzing {project.name} on {device}: {len(targets)} target(s), seed {args.seed}, {jobs} parallel job(s)"
+        + (f", {seconds:.0f}s per target" if seconds else "")
+    )
+    fuzz_args = dict(
+        project=args.project, device=device, iterations=args.iterations, seconds=seconds, seed=args.seed,
+        corpus=args.corpus, feedback=args.feedback,
+    )
+    if jobs == 1:
+        def run_all():
+            for t in targets:
+                corpus = Corpus(Path(args.corpus) if args.corpus else None, project.name, t.name)
+                yield fuzz_target(
+                    t, device, iterations=args.iterations, seconds=seconds, seed=args.seed, corpus=corpus,
+                    feedback=args.feedback,
+                )
+    else:
+        def run_all():
+            # One process per target: the fuzzer and Triton's interpreter are
+            # single-threaded, so this uses every core of the runner. Each
+            # target owns its corpus file, so the processes never share one.
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+
+            with ProcessPoolExecutor(max_workers=jobs, mp_context=multiprocessing.get_context("spawn")) as pool:
+                futures = [pool.submit(_fuzz_one, t.name, fuzz_args) for t in targets]
+                for fut in futures:
+                    yield fut.result()
     results = []
-    for t in targets:
-        corpus = Corpus(Path(args.corpus) if args.corpus else None, project.name, t.name)
-        r = fuzz_target(
-            t, device, iterations=args.iterations, seconds=seconds, seed=args.seed, corpus=corpus, feedback=args.feedback
-        )
+    for r in run_all():
         print(
-            f"  {t.name}: replayed {r.corpus_replayed} corpus case(s), fuzzed {r.cases}, "
+            f"  {r.target}: replayed {r.corpus_replayed} corpus case(s), fuzzed {r.cases}, "
             f"+{r.corpus_added} corpus, {len(r.findings)} finding(s), {r.seconds:.1f}s"
         )
         if r.interpreter_coverage:
@@ -202,8 +243,12 @@ def main(argv=None) -> int:
     p_run.add_argument("--target", action="append", help="only this target (repeatable)")
     p_run.add_argument("--iterations", type=int, default=200, help="cases per target (default 200)")
     p_run.add_argument("--seconds", type=float, default=None, help="time budget per target")
-    p_run.add_argument("--total-seconds", type=float, default=None, help="time budget for the whole project, split evenly over its targets (overrides --seconds)")
+    p_run.add_argument("--total-seconds", type=float, default=None, help="wall-clock time budget for the whole project, split evenly over its targets and --jobs (overrides --seconds)")
     p_run.add_argument("--seed", type=int, default=0)
+    p_run.add_argument(
+        "--jobs", type=int, default=1,
+        help="fuzz this many targets at once, one process each (0 = one per CPU core; default 1)",
+    )
     p_run.add_argument("--out", default="out", help="report directory (default ./out)")
     p_run.add_argument("--corpus", default=None, help="corpus directory to replay first and grow (e.g. ./corpus)")
     p_run.add_argument("--upstream-commit", default="", help="upstream commit under test, recorded in the report")

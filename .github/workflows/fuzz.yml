@@ -1,22 +1,32 @@
 name: continuous-fuzzing
 
-# Every 6 hours: install the latest commit of each project's default branch,
-# replay the saved corpus (regressions), fuzz new cases, and save the grown
-# corpus to the GitHub Actions cache.
+# Runs around the clock. Each run installs the latest commit of each
+# project's default branch, replays the saved corpus (regressions), fuzzes new
+# cases for close to the 6-hour job limit on every CPU core of the runner, and
+# saves the grown corpus to the GitHub Actions cache. When a run ends, the
+# next-run job dispatches the next one, so runs follow each other with no
+# gap. Standard GitHub-hosted runners are free for public repositories.
+# The 6-hourly schedule is only a watchdog that restarts the chain if it
+# breaks. To pause the chain, set the repository variable CONTINUOUS_FUZZING
+# to "false" (or disable the workflow).
 on:
   schedule:
     - cron: "17 */6 * * *"
   workflow_dispatch:
     inputs:
       seconds_per_target:
-        description: Fuzzing time per target, in seconds
-        default: "300"
-      seconds_per_project:
-        description: Optional fuzzing time per project, split over its targets (overrides seconds_per_target), e.g. 7200 for a 2-hour run
+        description: Optional fuzzing time per target, in seconds (used only when seconds_per_project is empty)
         default: ""
+      seconds_per_project:
+        description: Wall-clock fuzzing time per project, split over its targets and the runner's cores
+        default: "17400"
       timeout_minutes:
         description: Job timeout in minutes (GitHub-hosted runners allow up to 360)
-        default: "120"
+        default: "355"
+      continuous:
+        description: Dispatch the next run when this one ends
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -33,7 +43,7 @@ jobs:
     # GPU larger runner or a self-hosted machine) to fuzz on real hardware.
     # Without it, kernels run on CPU through Triton's interpreter.
     runs-on: ${{ vars.GPU_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || '120') }}
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || '355') }}
     strategy:
       fail-fast: false
       matrix:
@@ -87,15 +97,16 @@ jobs:
           gpu-kernel-fuzz show projects/${{ matrix.project }} --commit ${{ steps.upstream.outputs.commit }} \
             | jq -r '.install[]' | while read -r cmd; do echo "+ $cmd"; bash -ec "$cmd"; done
 
+      # One process per target, as many at once as the runner has cores.
       - name: Fuzz
         run: |
           set +e
           gpu-kernel-fuzz run projects/${{ matrix.project }} \
             --corpus corpus \
             --out out/${{ matrix.project }} \
-            --seconds "${{ inputs.seconds_per_target || '300' }}" \
-            ${{ inputs.seconds_per_project && format('--total-seconds {0}', inputs.seconds_per_project) || '' }} \
-            --iterations 1000000 \
+            ${{ (github.event_name == 'schedule' || inputs.seconds_per_project) && format('--total-seconds {0}', inputs.seconds_per_project || '17400') || format('--seconds {0}', inputs.seconds_per_target || '300') }} \
+            --jobs 0 \
+            --iterations 100000000 \
             --seed ${{ github.run_number }} \
             --upstream-commit ${{ steps.upstream.outputs.commit }} \
             --sanitize --allow-skip
@@ -204,3 +215,31 @@ jobs:
     steps:
       - id: deploy
         uses: actions/deploy-pages@v4
+
+  # Keep the chain going: start the next run as soon as this one ends, unless
+  # one is already waiting (e.g. queued by the schedule) or the chain is
+  # paused with the repository variable CONTINUOUS_FUZZING=false.
+  next-run:
+    needs: [fuzz, dashboard]
+    if: always() && (github.event_name == 'schedule' || inputs.continuous) && vars.CONTINUOUS_FUZZING != 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          waiting=0
+          for status in queued pending waiting requested; do
+            n=$(gh api "repos/$REPO/actions/workflows/fuzz.yml/runs?status=$status&per_page=1" --jq .total_count)
+            waiting=$((waiting + n))
+          done
+          if [ "$waiting" -gt 0 ]; then
+            echo "A run is already waiting; not dispatching another."
+            exit 0
+          fi
+          gh api -X POST "repos/$REPO/actions/workflows/fuzz.yml/dispatches" \
+            -f ref="${{ github.event.repository.default_branch }}" -f "inputs[continuous]=true"
+          echo "Dispatched the next run."

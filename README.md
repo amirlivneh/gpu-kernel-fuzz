@@ -97,17 +97,22 @@ values) until no smaller case fails the same way, and comes with a one-line
 
 ## Continuous fuzzing
 
-`.github/workflows/fuzz.yml` runs every 6 hours (and on demand). For each
-project it:
+`.github/workflows/fuzz.yml` runs around the clock, to use the free
+GitHub-hosted runner minutes of a public repository: each run fuzzes for
+close to the 6-hour job limit, and its last job dispatches the next run, so
+one starts as soon as the previous one ends. A 6-hourly schedule restarts the
+chain if it ever breaks. Set the repository variable `CONTINUOUS_FUZZING` to
+`false` to pause it. For each project a run:
 
 1. Resolves the latest commit of the upstream default branch.
 2. Installs the project at that commit.
 3. Replays the saved corpus. A corpus case that passed before and fails now
    is reported as a **regression** in that commit.
-4. Fuzzes new cases for a fixed time per target (default 300 s), backward
-   targets included. A manual run can instead give `seconds_per_project`
-   (split over the project's targets) and a longer `timeout_minutes`, e.g.
-   7200 and 180 for a 2-hour run.
+4. Fuzzes new cases for 4 h 50 min of wall-clock time (`seconds_per_project`,
+   default 17400), backward targets included, with one process per target on
+   every core of the runner (`run --jobs 0`). A manual run can give a shorter
+   `seconds_per_project`, or clear it and give `seconds_per_target` instead;
+   it starts the chain only when `continuous` is ticked.
 5. Writes the report to the job summary and uploads it as an artifact.
 6. Opens an issue in this repository (label `fuzz-finding`) for each new
    finding, one per (project, target, failure kind, layout). Each issue is
@@ -120,7 +125,7 @@ project it:
    first/last seen, run links) are in a collapsed section. Findings made on CPU
    are marked as not yet confirmed on a GPU. A finding that already has an
    open issue only updates that issue's "Last seen" line (and rewrites issues
-   written in an older layout), so the 6-hourly runs do not pile up
+   written in an older layout), so the repeated runs do not pile up
    duplicates. Close an issue as *completed* when the bug is fixed (it is
    reopened if the bug comes back) or as *not planned* to stop tracking it.
    Issues are never filed upstream. To preview locally:
