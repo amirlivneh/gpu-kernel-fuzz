@@ -1,4 +1,4 @@
-"""Command line: gpu-kernel-fuzz {list,run,replay,show,file-issues}."""
+"""Command line: gpu-kernel-fuzz {list,run,replay,show,file-issues,prioritize-issues}."""
 
 from __future__ import annotations
 
@@ -70,6 +70,12 @@ def cmd_file_issues(args) -> int:
     from .issues import main_file_issues
 
     return main_file_issues(args.findings, args.repo, args.run_url, args.dry_run)
+
+
+def cmd_prioritize_issues(args) -> int:
+    from .issues import main_prioritize_issues
+
+    return main_prioritize_issues(args.repo, args.dry_run)
 
 
 def cmd_run(args) -> int:
@@ -274,6 +280,11 @@ def main(argv=None) -> int:
     p_issues.add_argument("--run-url", default="", help="link to the CI run, shown in the issue")
     p_issues.add_argument("--dry-run", action="store_true", help="print what would be done; change nothing")
     p_issues.set_defaults(func=cmd_file_issues)
+
+    p_prio = sub.add_parser("prioritize-issues", help="add a priority label to finding issues that have none")
+    p_prio.add_argument("--repo", required=True, help="owner/name of this repository")
+    p_prio.add_argument("--dry-run", action="store_true", help="print what would be done; change nothing")
+    p_prio.set_defaults(func=cmd_prioritize_issues)
 
     p_replay = sub.add_parser("replay", parents=[common], help="re-run one case from a report")
     p_replay.add_argument("--case", required=True, help="case JSON from findings.json or report.md")

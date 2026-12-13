@@ -130,6 +130,20 @@ chain if it ever breaks. Set the repository variable `CONTINUOUS_FUZZING` to
    reopened if the bug comes back) or as *not planned* to stop tracking it.
    Issues are never filed upstream. To preview locally:
    `gpu-kernel-fuzz file-issues out/findings.json --repo OWNER/NAME --dry-run`.
+
+   Each issue also gets a priority label, with the reason in its fuzzer details:
+   - `priority-high`: silently wrong values on ordinary contiguous input, or
+     compute-sanitizer memory/race errors.
+   - `priority-medium`: wrong values only with non-contiguous input, in-place
+     overwrites of caller tensors, nondeterminism.
+   - `priority-low`: exceptions (loud failures), and errors that PyTorch shows
+     too in the same dtype ("possibly not a bug").
+
+   A small numeric error (under 1% of the expected value, or within 10x atol
+   where the expected value is about 0) lowers the priority one level, and a
+   regression raises it one level. A priority label set by hand is never
+   changed. `gpu-kernel-fuzz prioritize-issues --repo OWNER/NAME` labels
+   existing issues that have none, from their bodies.
 7. Saves the grown corpus (`corpus/<project>/<target>.jsonl`) to the
    GitHub Actions cache, one entry per project per run; the next run restores
    the most recent one. Nothing is committed. A cache entry that goes unused

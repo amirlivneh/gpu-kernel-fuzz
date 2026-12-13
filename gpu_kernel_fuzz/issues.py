@@ -10,6 +10,11 @@ issue body, so later runs find the issue again:
 - closed as not planned: leave it alone;
 - no issue: open one.
 
+Every finding issue also gets a priority label (priority-high/-medium/-low,
+see priority()); one that already has a priority label keeps it, so a person
+can reprioritize by hand. `prioritize-issues` labels existing issues the same
+way, reading the signature marker and report text from their bodies.
+
 Only the GitHub REST API of the repository given with --repo is called. Issues
 are never filed upstream.
 """
@@ -25,6 +30,13 @@ import urllib.request
 from typing import Callable, Optional
 
 LABEL = "fuzz-finding"
+# One of these goes on every finding issue; see priority(). A priority label a
+# person set by hand is never changed.
+PRIORITY_LABELS = {
+    "high": ("priority-high", "b60205", "Fuzz finding: silently wrong results on ordinary input"),
+    "medium": ("priority-medium", "fbca04", "Fuzz finding: wrong only on unusual input, or state corruption"),
+    "low": ("priority-low", "c5def5", "Fuzz finding: loud failure, or possibly not a bug"),
+}
 MARKER = "gpu-kernel-fuzz-signature"
 _MARKER_RE = re.compile(r"<!-- " + MARKER + r": (.+?) -->")
 _LAST_SEEN_RE = re.compile(r"^(- )?Last seen: .*$", re.MULTILINE)
@@ -57,7 +69,7 @@ def signature(project: str, finding: dict) -> str:
 
 # Bump when the issue layout changes: open issues in an older layout are
 # rewritten in place the next time their finding is seen.
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 _FORMAT_RE = re.compile(r"<!-- gpu-kernel-fuzz-format: (\d+) -->")
 _FIRST_SEEN_RE = re.compile(r"^First seen: (.*?)(?:, device `[^`]*`)?$", re.MULTILINE)
 
@@ -102,6 +114,108 @@ def _input_desc(finding: dict) -> str:
 def _dtype_phrase(finding: dict) -> str:
     dtypes = finding.get("dtypes") or [finding["case"]["dtype"]]
     return "/".join(dtypes)
+
+
+def _possibly_not_a_bug(finding: dict) -> bool:
+    """True when PyTorch in the same dtype is about as wrong (see _summary)."""
+    kind, stats = finding["kind"], _stats(finding)
+    if kind == "nan_mismatch":
+        return bool(stats.get("eager_nonfinite_too"))
+    if kind == "numeric" and stats.get("eager_max_abs_err") is not None:
+        return stats["eager_max_abs_err"] * 2 > stats.get("max_abs_err", 0.0)
+    return False
+
+
+_VERDICT_RE = re.compile(r"outside atol=([-+.\deE]+).*?max abs err ([-+.\deE]+); first bad index .*?: got ([^,]+), expected ([^;\s]+)")
+SMALL_ERROR_RELATIVE = 0.01  # within 1% of the reference at the first bad element
+SMALL_ERROR_ATOLS = 10       # or, where the reference is about 0, within this many atol
+
+
+def small_error(verdict: str) -> bool:
+    """True when a numeric verdict's error is small: wrong, but close.
+
+    Reads the oracle's verdict line ("... outside atol=A ...; max abs err E;
+    first bad index (i,): got G, expected X"), which is in both findings and
+    issue bodies. The relative test comes first because atol is sometimes
+    scaled by the data, which makes a multiple of it meaningless."""
+    m = _VERDICT_RE.search(verdict or "")
+    if not m:
+        return False
+    try:
+        atol, err, got, want = (float(v) for v in m.groups())
+    except ValueError:
+        return False
+    if abs(want) > atol:
+        return abs(got - want) <= SMALL_ERROR_RELATIVE * abs(want)
+    return err <= SMALL_ERROR_ATOLS * atol
+
+
+_SILENT_WRONG = ("numeric", "nan_mismatch", "shape")
+_STATE_CORRUPTION = ("input_mutated", "grad_output_mutated", "nondeterministic")
+
+
+def priority(kind: str, layout: str, possibly_not_a_bug: bool = False, regression: bool = False,
+             small: bool = False) -> tuple[str, str]:
+    """(level, reason) for a finding, level being high, medium or low.
+
+    high:   silently wrong values (or memory errors) on ordinary contiguous input,
+            which is what most callers pass.
+    medium: silently wrong values only on non-contiguous input (often internal
+            helpers that callers feed contiguous tensors), in-place overwrites of
+            caller tensors, nondeterminism, and anything unclassified.
+    low:    loud failures (exceptions), and errors that PyTorch itself shows in
+            the same dtype (flagged "possibly not a bug" in the report).
+    A small numeric error (see small_error) is lowered one level, and a
+    regression is raised one level, since it broke something that worked.
+    """
+    if kind in _SILENT_WRONG and possibly_not_a_bug:
+        level, reason = "low", "PyTorch in the same dtype shows a comparable error, so this is possibly not a bug"
+    elif kind in _SILENT_WRONG and layout != "padded":
+        level, reason = "high", "silently wrong results on ordinary contiguous input"
+    elif kind in _SILENT_WRONG:
+        level, reason = "medium", "silently wrong results, but only with non-contiguous input"
+    elif kind.startswith("sanitizer:"):
+        level, reason = "high", "compute-sanitizer reports memory or race errors"
+    elif kind in _STATE_CORRUPTION:
+        level, reason = "medium", {
+            "input_mutated": "overwrites caller tensors in place",
+            "grad_output_mutated": "overwrites the incoming gradient in place",
+            "nondeterministic": "results differ between identical calls",
+        }[kind]
+    elif kind == "exception":
+        level, reason = "low", "fails loudly with an exception rather than returning wrong results"
+    else:
+        level, reason = "medium", f"unclassified failure kind `{kind}`"
+    if small and kind == "numeric" and level != "low":
+        level = "low" if level == "medium" else "medium"
+        reason += f"; lowered one level because the error is small (under 1% of the expected value)"
+    if regression and level != "high":
+        level = "medium" if level == "low" else "high"
+        reason += "; raised one level because it is a regression"
+    return level, reason
+
+
+def finding_priority(finding: dict) -> tuple[str, str]:
+    return priority(finding["kind"], finding["case"]["layout"], _possibly_not_a_bug(finding),
+                    bool(finding.get("regression")), small_error(finding.get("detail") or ""))
+
+
+def issue_priority(issue: dict) -> Optional[tuple[str, str]]:
+    """Priority of an existing issue, from its signature marker and body text."""
+    text = issue.get("body") or ""
+    m = _MARKER_RE.search(text)
+    if not m:
+        return None
+    _project, _target, kind, layout = m.group(1).rsplit("|", 3)
+    return priority(kind, layout, "**Possibly not a bug:**" in text, "so this is a regression" in text, small_error(text))
+
+
+def _label_names(issue: dict) -> list[str]:
+    return [l["name"] if isinstance(l, dict) else l for l in issue.get("labels") or []]
+
+
+def _has_priority(issue: dict) -> bool:
+    return any(n.startswith("priority-") for n in _label_names(issue))
 
 
 def title(project: str, finding: dict) -> str:
@@ -320,6 +434,7 @@ def body(report: dict, finding: dict, run_url: str, first_seen: str = "") -> str
         "<details><summary>Fuzzer details</summary>",
         "",
         f"- Target: `{finding['target']}`, failure kind: `{finding['kind']}`, layout: `{case['layout']}`",
+        "- Suggested priority: **{}** ({})".format(*finding_priority(finding)),
         f"- First seen: {first}",
         "- " + _last_seen(report, run_url),
         f"- Seen {finding.get('hits', 1)} time(s) after shrinking, in dtypes "
@@ -346,15 +461,19 @@ def body(report: dict, finding: dict, run_url: str, first_seen: str = "") -> str
     return "\n".join(lines)
 
 
-def _existing_issues(api: Api) -> dict[str, dict]:
-    """Map signature -> issue, over every issue with the label, open first."""
+def _existing_issues(api: Api, every: bool = False):
+    """Map signature -> issue, over every issue with the label, open first.
+
+    With every=True, return the list of all those issues instead."""
     found: dict[str, dict] = {}
+    allissues: list[dict] = []
     page = 1
     while True:
         batch = api("GET", f"issues?labels={LABEL}&state=all&per_page=100&page={page}", None) or []
         for issue in batch:
             if "pull_request" in issue:
                 continue
+            allissues.append(issue)
             m = _MARKER_RE.search(issue.get("body") or "")
             if not m:
                 continue
@@ -364,16 +483,47 @@ def _existing_issues(api: Api) -> dict[str, dict]:
             if prev is None or (issue["state"] == "open" and prev["state"] != "open"):
                 found[sig] = issue
         if len(batch) < 100:
-            return found
+            return allissues if every else found
         page += 1
 
 
 def _ensure_label(api: Api) -> None:
-    try:
-        api("POST", "labels", {"name": LABEL, "color": "d93f0b", "description": "Opened by the continuous fuzzer"})
-    except urllib.error.HTTPError as e:
-        if e.code != 422:  # 422: the label already exists
-            raise
+    labels = [(LABEL, "d93f0b", "Opened by the continuous fuzzer"), *PRIORITY_LABELS.values()]
+    for name, color, description in labels:
+        try:
+            api("POST", "labels", {"name": name, "color": color, "description": description})
+        except urllib.error.HTTPError as e:
+            if e.code != 422:  # 422: the label already exists
+                raise
+
+
+def _add_priority(api: Api, issue: dict, level: str, dry_run: bool, log) -> None:
+    """Label an issue with its priority unless it already has one (maybe set by hand)."""
+    if _has_priority(issue):
+        return
+    name = PRIORITY_LABELS[level][0]
+    log(f"  priority: #{issue['number']} -> {name}")
+    if not dry_run:
+        api("POST", f"issues/{issue['number']}/labels", {"labels": [name]})
+    issue["labels"] = _label_names(issue) + [name]
+
+
+def prioritize_issues(api: Api, dry_run: bool = False, log=print) -> dict[str, list]:
+    """Add a priority label to every finding issue (open or closed) that lacks one."""
+    if not dry_run:
+        _ensure_label(api)
+    done: dict[str, list] = {"high": [], "medium": [], "low": [], "kept": []}
+    for issue in _existing_issues(api, every=True):
+        if _has_priority(issue):
+            done["kept"].append(issue["number"])
+            continue
+        p = issue_priority(issue)
+        if p is None:
+            continue
+        log(f"#{issue['number']}: {p[0]} ({p[1]})")
+        done[p[0]].append(issue["number"])
+        _add_priority(api, issue, p[0], dry_run, lambda *_: None)
+    return done
 
 
 def file_issues(report: dict, api: Api, run_url: str = "", dry_run: bool = False, log=print) -> dict[str, list]:
@@ -393,7 +543,9 @@ def file_issues(report: dict, api: Api, run_url: str = "", dry_run: bool = False
             done["opened"].append(sig)
             log(f"open: {title(project, f)}")
             if not dry_run:
-                new = api("POST", "issues", {"title": title(project, f), "body": body(report, f, run_url), "labels": [LABEL]})
+                level = finding_priority(f)[0]
+                new = api("POST", "issues", {"title": title(project, f), "body": body(report, f, run_url),
+                                             "labels": [LABEL, PRIORITY_LABELS[level][0]]})
                 existing[sig] = new
                 log(f"  {new.get('html_url', '')}")
             continue
@@ -424,16 +576,26 @@ def file_issues(report: dict, api: Api, run_url: str = "", dry_run: bool = False
             log(f"known: #{num} ({sig}), " + ("rewriting in the current format" if upgrade else "updating last seen"))
             if not dry_run and (new_body != old_body or new_title != issue.get("title")):
                 api("PATCH", f"issues/{num}", {"body": new_body, "title": new_title})
+        _add_priority(api, issue, finding_priority(f)[0], dry_run, log)
         issue["body"] = new_body
     return done
+
+
+def _api_from_env(repo: str, dry_run: bool) -> Api:
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+    if not token and not dry_run:
+        raise SystemExit("set GITHUB_TOKEN (or GH_TOKEN), or pass --dry-run")
+    return github_api(repo, token, os.environ.get("GITHUB_API_URL", "https://api.github.com"))
 
 
 def main_file_issues(findings_path: str, repo: str, run_url: str, dry_run: bool) -> int:
     with open(findings_path) as fh:
         report = json.load(fh)
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
-    if not token and not dry_run:
-        raise SystemExit("set GITHUB_TOKEN (or GH_TOKEN), or pass --dry-run")
-    base = os.environ.get("GITHUB_API_URL", "https://api.github.com")
-    file_issues(report, github_api(repo, token, base), run_url=run_url, dry_run=dry_run)
+    file_issues(report, _api_from_env(repo, dry_run), run_url=run_url, dry_run=dry_run)
+    return 0
+
+
+def main_prioritize_issues(repo: str, dry_run: bool) -> int:
+    done = prioritize_issues(_api_from_env(repo, dry_run), dry_run=dry_run)
+    print(", ".join(f"{k}: {len(v)}" for k, v in done.items()))
     return 0
