@@ -24,6 +24,8 @@ commit.
 | NaN / inf pattern | overflow, missing masking, divide-by-zero |
 | row-padded (non-contiguous) inputs | kernels that assume `stride == width` |
 | sizes at block edges (`2^k - 1`, `2^k + 1`, primes, 1) | tail-masking and tiling bugs |
+| kernel settings: flags, modes, scalar options, optional inputs (`Params`) | bugs behind non-default options (casting modes, in-place paths, reductions, softcapping, z-loss, output dtypes, reduction dims) |
+| every `@triton.autotune` config, not just the fastest | configs a test GPU never picks: a block size that does not divide the shape, split-K, deeper pipelines |
 | input left unchanged | accidental in-place writes |
 | two runs bitwise identical | nondeterministic reductions, races |
 | backward pass vs float64 autograd (targets with `backward=True`) | wrong gradients, overflow in fused backward math, backward kernels that overwrite inputs or the upstream gradient |
@@ -85,9 +87,9 @@ values) until no smaller case fails the same way, and comes with a one-line
 
 | Project | Upstream | Targets | Runs on CPU runner |
 |---|---|---|---|
-| `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) `main` | rms_norm, layer_norm, swiglu, swiglu_fused_gate_up, geglu, softmax (each forward and backward) | yes |
+| `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) `main` | rms_norm, layer_norm, swiglu, swiglu_fused_gate_up, geglu, softmax, cross_entropy (each forward and backward) | yes |
 | `unsloth` | [unslothai/unsloth](https://github.com/unslothai/unsloth) `main` | rms_norm, gemma_rms_norm, layer_norm, add_rms_norm, swiglu, geglu_exact, geglu_approx, rope, rope_indexed, qk_norm_rope, cross_entropy | yes |
-| `flash-linear-attention` | [fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention) `main` | l2norm, rms_norm, logsumexp | logsumexp only |
+| `flash-linear-attention` | [fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention) `main` | l2norm, rms_norm, logsumexp | yes |
 | `flaggems` | [FlagOpen/FlagGems](https://github.com/FlagOpen/FlagGems) `master` | softmax, log_softmax, cumsum, rms_norm | GPU only |
 | `vllm` | [vllm-project/vllm](https://github.com/vllm-project/vllm) `main` | unified_attention, prefill_attention, merge_attn_states, fused_moe_gemm, per_token_quant_int8, per_token_group_quant_int8, triton_scaled_mm, awq_dequantize, awq_gemm | yes |
 | `sglang` | [sgl-project/sglang](https://github.com/sgl-project/sglang) `main` | decode_attention, prefill_attention, merge_state, fused_moe_gemm, moe_sum_reduce, per_token_quant_int8, per_token_group_quant_int8, per_token_group_quant_fp8 | yes |
@@ -294,10 +296,62 @@ tables, MoE routing and block alignment, quantization step units) the vLLM
 and SGLang targets share.
 
 Useful `Target` options: `dtypes`, `tolerances` (per dtype `(atol, rtol)`),
-`params` (draws scalar arguments such as `eps`), `noncontiguous`,
+`params` (the kernel's settings, see below), `noncontiguous`,
 `check_determinism`, `mutates_inputs`, `max_numel`, `values`, `atol_scale`,
 and for backward
 passes `backward`, `grad_inputs`, `grad_tolerances`, `mutates_grad_output`.
+
+### Settings and autotune configs
+
+A kernel is more than its tensors. Flags, modes, scalar options and
+optional inputs pick different code paths, and production users set them in
+combinations a test suite rarely tries. Declare every option of the API under
+test as a setting:
+
+```python
+from gpu_kernel_fuzz import Params, Seed
+
+params=Params(
+    eps=(1e-6, 1e-5),
+    casting_mode=("llama", "gemma", "none"),  # first value: the default
+    in_place=(False, True),
+    softcap=(None, 30.0, 30.0),               # listed twice: drawn twice as often
+    label_seed=Seed(),                         # a random seed, not a setting
+)
+```
+
+Kernel and reference both receive the drawn values as keyword arguments.
+Settings are part of the case and the corpus, like sizes and dtypes:
+
+- mutation changes one setting at a time (a quarter of all mutations on
+  targets with settings), so the fuzzer explores combinations near cases
+  that reached new code;
+- every setting value counts as a coverage feature, so the corpus keeps a case
+  for each value to mutate from (on GPU runners, so corpus replay covers each
+  value);
+- shrinking puts each setting back to its first listed value when the failure
+  does not need it, so a report names only the settings that matter;
+- the report has a settings-coverage table: values run per setting, and any
+  declared value that never ran.
+
+An optional tensor (bias, residual, class weights) is a `Tensor` input plus a
+boolean setting that decides whether the kernel gets it. Dtypes and other
+non-JSON values are named by strings and mapped in the wrapper. An output
+stored in a lower precision than the case dtype (an `output_dtype` setting)
+is compared at that dtype's tolerance. The old form, `params=lambda rng:
+{...}`, still works, but is only ever redrawn whole.
+
+Each case also carries `tune`, a seed for autotune configs
+(`gpu_kernel_fuzz/tuning.py`). While the case runs, every `@triton.autotune`
+kernel it launches takes the config picked by a stable hash of (tune, kernel,
+config) instead of the fastest one, on GPUs as well as under the
+interpreter. The pick does not depend on the shape, so a shrunk case keeps
+its config, and mutating `tune` alone changes the config at the same shape.
+On a GPU, a config too large for the device (shared memory, registers) is
+skipped, as real autotuning does. Configs run per kernel are coverage
+features and appear in the settings-coverage table ("configs run / listed");
+a reproducer pins each autotuned kernel to the config the failing case ran
+with `pin_autotune_config(...)`.
 
 ## Coverage feedback under the CPU interpreter
 
@@ -312,11 +366,11 @@ features:
   empty. Masks are array operations under the interpreter, not branches, so
   line coverage alone cannot tell a full tile from a ragged tail tile.
 
-A passing case is kept in the corpus only if it adds a feature (dtype and
-layout count as features, since they change numerics but not the code path).
+A passing case is kept in the corpus only if it adds a feature (dtype,
+layout, each setting value and each autotune config count as features).
 Half of the new cases are mutations of corpus cases (a dim moved by one,
-doubled, halved or snapped to a power-of-two edge; dtype, layout, values or
-params changed). The report lists coverage per target and any `@triton.jit`
+doubled, halved or snapped to a power-of-two edge; dtype, layout, values,
+one setting or the autotune config changed). The report lists coverage per target and any `@triton.jit`
 function, defined next to a kernel that ran, that never ran. That is how we
 found that Liger's multi-block softmax (rows over 65,536) and its fused
 gate-up SwiGLU (a separate API, used by the Megatron integration) were never

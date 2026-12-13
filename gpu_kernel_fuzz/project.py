@@ -43,6 +43,11 @@ def load_project(path: str | Path) -> Project:
     from .interpreter_compat import install as install_interpreter_compat
 
     install_interpreter_compat()
+    # Autotune configs become a fuzzed setting (after the interpreter shim,
+    # whose shape-keyed pick stays the fallback).
+    from .tuning import install as install_tuning
+
+    install_tuning()
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
     spec.loader.exec_module(module)

@@ -2,6 +2,11 @@
 
 FlagGems is a natural fit for differential fuzzing: every op has an exact
 PyTorch counterpart, used here (in float64) as the reference.
+
+Inputs are 3D so the ATen arguments can be fuzzed too: the reduction `dim`
+(FlagGems runs a different kernel for the innermost dim than for the others),
+`half_to_float` for the softmaxes, the accumulation `dtype` of cumsum, and a
+normalized_shape spanning one or two trailing dims for rms_norm.
 """
 
 import torch
@@ -10,50 +15,86 @@ from flag_gems.ops.log_softmax import log_softmax as gems_log_softmax
 from flag_gems.ops.rms_norm import rms_norm as gems_rms_norm
 from flag_gems.ops.softmax import softmax as gems_softmax
 
-from gpu_kernel_fuzz import Dim, Target, Tensor
+from gpu_kernel_fuzz import Dim, Params, Target, Tensor
 
+BATCH = Dim(min=1, max=8, hints=(1, 2, 4, 8))
 ROWS = Dim(min=1, max=256, hints=(1, 8, 32, 64, 128, 256))
 COLS = Dim(min=1, max=16384)
-DIMS = {"M": ROWS, "N": COLS}
-ROW_N = ("M", "N")
+DIMS = {"B": BATCH, "M": ROWS, "N": COLS}
+BMN = ("B", "M", "N")
+
+_HALF = (torch.float16, torch.bfloat16)
+_softmax_params = Params(dim=(-1, 1, 0), half_to_float=(False, True))
 
 
-def softmax(x):
-    return gems_softmax(x, -1)
+def _half_to_float(x, half_to_float):
+    # ATen only accepts half_to_float for half-precision inputs.
+    return half_to_float and x.dtype in _HALF
 
 
-def log_softmax(x):
-    return gems_log_softmax(x, -1)
+def softmax(x, dim, half_to_float):
+    return gems_softmax(x, dim, _half_to_float(x, half_to_float))
 
 
-def cumsum(x):
-    return gems_cumsum(x, dim=-1)
+def log_softmax(x, dim, half_to_float):
+    return gems_log_softmax(x, dim, _half_to_float(x, half_to_float))
 
 
-def rms_norm(x, weight, eps):
-    return gems_rms_norm(x, [x.shape[-1]], weight, eps)
+def softmax_ref(x, dim, half_to_float):
+    return torch.softmax(x, dim)
 
 
-def rms_norm_ref(x, weight, eps):
-    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * weight
+def log_softmax_ref(x, dim, half_to_float):
+    return torch.log_softmax(x, dim)
 
 
-def _eps(rng):
-    return {"eps": rng.choice([1e-6, 1e-5])}
+_cumsum_params = Params(dim=(-1, 1, 0), dtype=(None, "float32", "float64"))
+_DTYPES = {None: None, "float32": torch.float32, "float64": torch.float64}
+
+
+def cumsum(x, dim, dtype):
+    return gems_cumsum(x, dim=dim, dtype=_DTYPES[dtype])
+
+
+def cumsum_ref(x, dim, dtype):
+    return torch.cumsum(x, dim)
+
+
+# normalized_shape over the last dim (weight [N]) or the last two ([M, N]).
+_rms_params = Params(eps=(1e-6, 1e-5), norm_dims=(1, 2))
+
+
+def rms_norm(x, weight, eps, norm_dims):
+    w = weight if norm_dims == 2 else weight[0]
+    return gems_rms_norm(x, list(x.shape[-norm_dims:]), w, eps)
+
+
+def rms_norm_ref(x, weight, eps, norm_dims):
+    w = weight if norm_dims == 2 else weight[0]
+    axes = tuple(range(-norm_dims, 0))
+    return x * torch.rsqrt(x.pow(2).mean(axes, keepdim=True) + eps) * w
 
 
 TARGETS = [
-    Target("softmax", softmax, lambda x: torch.softmax(x, -1), [Tensor("x", ROW_N)], DIMS),
-    Target("log_softmax", log_softmax, lambda x: torch.log_softmax(x, -1), [Tensor("x", ROW_N)], DIMS),
+    Target("softmax", softmax, softmax_ref, [Tensor("x", BMN)], DIMS, params=_softmax_params),
+    Target("log_softmax", log_softmax, log_softmax_ref, [Tensor("x", BMN)], DIMS, params=_softmax_params),
     # Prefix sums lose precision with length; allow for one output rounding
     # plus float32 accumulation.
     Target(
         "cumsum",
         cumsum,
-        lambda x: torch.cumsum(x, -1),
-        [Tensor("x", ROW_N)],
+        cumsum_ref,
+        [Tensor("x", BMN)],
         DIMS,
+        params=_cumsum_params,
         tolerances={torch.float32: (1e-4, 1e-4), torch.float16: (3e-2, 1e-2), torch.bfloat16: (2e-1, 2e-2)},
     ),
-    Target("rms_norm", rms_norm, rms_norm_ref, [Tensor("x", ROW_N), Tensor("weight", ("N",))], DIMS, params=_eps),
+    Target(
+        "rms_norm",
+        rms_norm,
+        rms_norm_ref,
+        [Tensor("x", BMN), Tensor("weight", ("M", "N"))],
+        DIMS,
+        params=_rms_params,
+    ),
 ]

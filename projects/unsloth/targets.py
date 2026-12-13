@@ -22,7 +22,7 @@ import types
 import torch
 import torch.nn.functional as F
 
-from gpu_kernel_fuzz import Dim, Target, Tensor
+from gpu_kernel_fuzz import Dim, Params, Seed, Target, Tensor
 
 
 def _import_kernels():
@@ -74,8 +74,7 @@ DIMS = {"M": ROWS, "N": HIDDEN}
 ROW_N = ("M", "N")
 
 
-def _eps(rng):
-    return {"eps": rng.choice([1e-6, 1e-5])}
+_eps = Params(eps=(1e-6, 1e-5))
 
 
 # --- RMSNorm (Llama casting: normalize in fp32, round, then multiply W) -------
@@ -246,8 +245,7 @@ def rope_indexed_ref(Q, Kt, cos, sin, pos_seed):
     return _rope_ref(Q, c, s), _rope_ref(Kt, c, s)
 
 
-def _pos_seed(rng):
-    return {"pos_seed": rng.randrange(1 << 31)}
+_pos_seed = Params(pos_seed=Seed())
 
 
 def _magnitude(**kw):
@@ -264,25 +262,41 @@ def _pow2(x):
     return x[..., :d]
 
 
-def qk_norm_rope(Q, Kt, Wq, Wk, cos, sin, eps):
+# Settings: separate eps for q_norm and k_norm (eps_k None: same as eps), and
+# explicit position ids (has_indices, the packed-sequence path) drawn from
+# pos_seed.
+_qk_params = Params(eps=(1e-6, 1e-5), eps_k=(None, 1e-6, 1e-5), has_indices=(False, True), pos_seed=Seed())
+
+
+def qk_norm_rope(Q, Kt, Wq, Wk, cos, sin, eps, eps_k, has_indices, pos_seed):
     Q, Kt, Wq, Wk = _pow2(Q), _pow2(Kt), _pow2(Wq).contiguous(), _pow2(Wk).contiguous()
     cos, sin = _table(_pow2(cos)).contiguous(), _table(_pow2(sin)).contiguous()
-    idx = cos.new_empty(1, dtype=torch.int32)
+    if has_indices:
+        pos = _positions(pos_seed, Q.shape[0], Q.shape[1], cos.shape[0], Q.device)
+        idx = pos.reshape(-1).to(torch.int32).contiguous()
+    else:
+        idx = cos.new_empty(1, dtype=torch.int32)
     m = K["qk_norm_rope"]
-    Qo, Ko = m.Fast_QK_Norm_RoPE.apply(Q, Kt, Wq, Wk, cos, sin, idx, eps, eps, False)
+    Qo, Ko = m.Fast_QK_Norm_RoPE.apply(Q, Kt, Wq, Wk, cos, sin, idx, eps, eps if eps_k is None else eps_k, has_indices)
     return Qo, Ko
 
 
-def qk_norm_rope_ref(Q, Kt, Wq, Wk, cos, sin, eps):
+def qk_norm_rope_ref(Q, Kt, Wq, Wk, cos, sin, eps, eps_k, has_indices, pos_seed):
     Q, Kt, Wq, Wk = _pow2(Q), _pow2(Kt), _pow2(Wq), _pow2(Wk)
     cos, sin = _table(_pow2(cos)), _table(_pow2(sin))
 
-    def norm(x, w):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * w
+    def norm(x, w, e):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + e) * w
 
-    # [B, S, H, D]: cos/sin [S, D] broadcast over heads.
-    c, s = cos.unsqueeze(1), sin.unsqueeze(1)
-    return _rope_ref(norm(Q, Wq), c, s), _rope_ref(norm(Kt, Wk), c, s)
+    if has_indices:
+        # [B, S, H, D]: cos/sin gathered per token [B, S, D], broadcast over heads.
+        pos = _positions(pos_seed, Q.shape[0], Q.shape[1], cos.shape[0], "cpu")
+        c, s = cos[pos].unsqueeze(2), sin[pos].unsqueeze(2)
+    else:
+        # [B, S, H, D]: cos/sin [S, D] broadcast over heads.
+        c, s = cos.unsqueeze(1), sin.unsqueeze(1)
+    ek = eps if eps_k is None else eps_k
+    return _rope_ref(norm(Q, Wq, eps), c, s), _rope_ref(norm(Kt, Wk, ek), c, s)
 
 
 # --- Cross-entropy (per-row losses, before the n_items mean) ---------------------
@@ -312,14 +326,13 @@ def cross_entropy_ref(logits, label_seed, ignore, softcap, scale):
     return F.cross_entropy(x, labels, ignore_index=-100, reduction="none")
 
 
-def _ce_params(rng):
-    return {
-        "label_seed": rng.randrange(1 << 31),
-        "ignore": rng.choice([0.0, 0.0, 0.25, 1.0]),
-        # Gemma 2 caps logits at 30; Cohere scales them by 0.0625.
-        "softcap": rng.choice([0, 0, 30.0]),
-        "scale": rng.choice([0, 0, 0.0625, 2.0]),
-    }
+_ce_params = Params(
+    label_seed=Seed(),
+    ignore=(0.0, 0.0, 0.25, 1.0),
+    # Gemma 2 caps logits at 30; Cohere scales them by 0.0625.
+    softcap=(0, 0, 30.0),
+    scale=(0, 0, 0.0625, 2.0),
+)
 
 
 # Unsloth's cross-entropy splits the vocab into 65536-wide chunks above
@@ -398,7 +411,7 @@ TARGETS = [
         # Norm weights near 1, as trained q_norm / k_norm weights are.
         QK_INPUTS[:2] + [Tensor("Wq", ("D",), values="positive"), Tensor("Wk", ("D",), values="positive")] + QK_INPUTS[2:],
         QKN,
-        params=_eps,
+        params=_qk_params,
         backward=True,
         # Unsloth only fuses frozen norm weights (it falls back otherwise).
         grad_inputs=("Q", "Kt"),

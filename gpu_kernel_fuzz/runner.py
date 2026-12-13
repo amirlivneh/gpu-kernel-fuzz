@@ -15,7 +15,7 @@ from .corpus import Corpus, coverage_key
 from .generate import mutate_case, sample_case
 from .oracle import Verdict, check
 from .shrink import shrink
-from .spec import Target
+from .spec import Params, Target
 
 
 @dataclass
@@ -70,6 +70,48 @@ class TargetResult:
     unlaunched_kernels: list[str] = field(default_factory=list)
     # (cases run, corpus size, distinct features) after each fuzz case.
     history: list[tuple[int, int, int]] = field(default_factory=list)
+    # Settings coverage: how often each parameter value and each autotune
+    # config ran (see settings_coverage()).
+    param_counts: dict = field(default_factory=dict)
+    config_counts: dict = field(default_factory=dict)
+    config_totals: dict = field(default_factory=dict)
+    declared_params: dict = field(default_factory=dict)
+
+    def note_settings(self, case: Case, configs: dict) -> None:
+        for name, value in case.params.items():
+            if name in self.declared_params:
+                self.param_counts.setdefault(name, Counter())[repr(value)] += 1
+        for kernel, (config, total) in configs.items():
+            self.config_counts.setdefault(kernel, Counter())[config] += 1
+            self.config_totals[kernel] = max(total, self.config_totals.get(kernel, 0))
+
+    def settings_coverage(self) -> dict:
+        """Per parameter: values run (and declared values never run); per autotuned kernel: configs run."""
+        params = {}
+        for name, counts in sorted(self.param_counts.items()):
+            entry = {"values_run": dict(counts)}
+            if name in self.declared_params:
+                entry["never_run"] = [v for v in self.declared_params[name] if v not in counts]
+            params[name] = entry
+        for name, declared in self.declared_params.items():
+            if name not in params:
+                params[name] = {"values_run": {}, "never_run": list(declared)}
+        autotune = {
+            k: {"configs_run": len(c), "configs_listed": self.config_totals.get(k, 0), "counts": dict(c)}
+            for k, c in sorted(self.config_counts.items())
+        }
+        return {"params": params, "autotune": autotune}
+
+
+def _settings_features(case: Case, verdict: Verdict, result: TargetResult) -> set:
+    """Interpreter features plus the case's dtype, layout, settings and autotune configs."""
+    features = set(verdict.features) | {("input", "dtype", case.dtype), ("input", "layout", case.layout)}
+    for name, value in case.params.items():
+        if name in result.declared_params:
+            features.add(("param", name, repr(value)))
+    for kernel, (config, _) in verdict.configs.items():
+        features.add(("config", kernel, config))
+    return features
 
 
 def fuzz_target(
@@ -97,6 +139,9 @@ def fuzz_target(
         raise ValueError(f"unknown feedback mode: {feedback}")
     rng = random.Random(f"{seed}:{target.name}")
     result = TargetResult(target.name, feedback=feedback)
+    if isinstance(target.params, Params):
+        # Seeds are not settings: leave them out of settings coverage.
+        result.declared_params = {n: [repr(v) for v in target.params.choices(n)] for n in target.params.settings()}
     # Trace whenever the interpreter runs, so both modes report coverage.
     tracer = None
     if cov.interpreter_active():
@@ -146,8 +191,9 @@ def fuzz_target(
             continue
         result.corpus_replayed += 1
         verdict = check(target, case, device, tracer)
+        result.note_settings(case, verdict.configs)
         seen.update(verdict.features)
-        corpus.features.update(verdict.features)
+        corpus.features.update(_settings_features(case, verdict, result))
         if verdict.ok or verdict.kind == "invalid":
             continue
         if record_failure(case, verdict, regression=(reason == "coverage")):
@@ -168,6 +214,7 @@ def fuzz_target(
         result.coverage[f"dtype={case.dtype}"] += 1
         result.coverage[f"layout={case.layout}"] += 1
         verdict = check(target, case, device, tracer)
+        result.note_settings(case, verdict.configs)
         seen.update(verdict.features)
         result.history.append((result.cases, len(corpus.entries), len(seen)))
         if verdict.kind == "invalid":
@@ -177,10 +224,15 @@ def fuzz_target(
             if feedback == "interpreter":
                 # dtype and layout change numerics without changing the code
                 # path under the interpreter, so they count as features too.
-                features = set(verdict.features) | {("input", "dtype", case.dtype), ("input", "layout", case.layout)}
+                # So do settings: each parameter value and each autotune
+                # config gets a corpus case to mutate from.
+                features = _settings_features(case, verdict, result)
                 kept = corpus.consider_features(case, features)
             else:
-                kept = corpus.consider(case)
+                # Also keep the first case to run each setting value or
+                # autotune config, so corpus replay covers them all.
+                settings = {f for f in _settings_features(case, verdict, result) if f[0] in ("param", "config")}
+                kept = corpus.consider(case) or corpus.consider_features(case, settings)
             if kept and len(result.passing_sample) < 8:
                 result.passing_sample.append(case)
             continue

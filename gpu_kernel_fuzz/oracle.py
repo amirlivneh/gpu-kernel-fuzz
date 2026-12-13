@@ -9,8 +9,9 @@ from typing import Any, Optional
 
 import torch
 
+from . import tuning
 from .case import Case, _values, build_inputs
-from .spec import Target
+from .spec import DEFAULT_GRAD_TOLERANCES, DEFAULT_TOLERANCES, Target
 
 _LAYOUT_REJECTION = re.compile(r"contiguous|view size is not compatible|stride", re.IGNORECASE)
 
@@ -24,6 +25,8 @@ class Verdict:
     # Interpreter coverage features of the first kernel run (see coverage.py);
     # empty when not traced.
     features: frozenset = frozenset()
+    # Autotuned kernels the case launched: name -> (config run, configs listed).
+    configs: dict = field(default_factory=dict)
 
 
 def _as_tuple(out: Any) -> tuple[torch.Tensor, ...]:
@@ -111,8 +114,10 @@ def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float, atol
 
 
 def check(target: Target, case: Case, device: str, tracer=None) -> Verdict:
-    verdict, features = _check(target, case, device, tracer)
+    with tuning.case_tuning(case.tune) as configs:
+        verdict, features = _check(target, case, device, tracer)
     verdict.features = frozenset(features)
+    verdict.configs = dict(configs)
     return verdict
 
 
@@ -153,7 +158,11 @@ def _check(target: Target, case: Case, device: str, tracer) -> tuple[Verdict, se
         scales = target.atol_scale(**ref_inputs, **case.params)
     for i, (out, ref) in enumerate(zip(outs, refs)):
         scale = scales[i] if isinstance(scales, (tuple, list)) else scales
-        failure = compare(out, ref, atol, rtol, atol_scale=scale)
+        # An output stored in a lower precision than the case dtype (a
+        # setting such as output_dtype or loss_dtype) is allowed its dtype's
+        # rounding.
+        o_atol, o_rtol = DEFAULT_TOLERANCES.get(out.dtype, (0.0, 0.0)) if isinstance(out, torch.Tensor) else (0.0, 0.0)
+        failure = compare(out, ref, max(atol, o_atol), max(rtol, o_rtol), atol_scale=scale)
         if failure:
             if len(outs) > 1:
                 failure.detail = f"output {i}: {failure.detail}"
@@ -307,6 +316,13 @@ def _check_backward(target: Target, case: Case, device: str, tracer) -> tuple[Ve
     ref_grads = tuple(torch.zeros_like(ref_leaves[n]) if g is None else g for n, g in zip(names, ref_grads))
 
     atol, rtol = target.tolerance(case.torch_dtype)
+    # A forward output stored in a lower precision than the case dtype (a
+    # setting such as output_dtype) is what the backward starts from: allow
+    # that dtype's gradient rounding.
+    for g in upstream:
+        if g is not None and g.dtype in DEFAULT_GRAD_TOLERANCES:
+            o_atol, o_rtol = DEFAULT_GRAD_TOLERANCES[g.dtype]
+            atol, rtol = max(atol, o_atol), max(rtol, o_rtol)
     # Gradient elements are sums of products of upstream grads and saved
     # activations, which cancel. Measure atol against the largest finite
     # magnitude of the upstream grad and of the expected gradient.

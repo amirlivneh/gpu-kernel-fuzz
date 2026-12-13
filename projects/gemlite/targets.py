@@ -18,7 +18,7 @@ import types
 
 import torch
 
-from gpu_kernel_fuzz import Dim, Target, Tensor
+from gpu_kernel_fuzz import Dim, Params, Target, Tensor
 
 
 def _stub_cuda_queries():
@@ -60,14 +60,13 @@ K = Dim(min=128, max=4096, choices=(128, 256, 384, 512, 640, 1024, 2048, 4096))
 N = Dim(min=1, max=2048, hints=(16, 32, 64, 128, 256, 512, 1024, 2048))
 
 
-def _params(rng):
-    return {
-        "nbits": rng.choice([1, 2, 4, 8]),
-        "group_size": rng.choice([32, 64, 128]),
-        # fma_mode=True stores -zero * scale (GemLite's default); False
-        # stores the zero point and computes (q - zero) * scale.
-        "fma_mode": rng.random() < 0.75,
-    }
+_params = Params(
+    nbits=(1, 2, 4, 8),
+    group_size=(32, 64, 128),
+    # fma_mode=True stores -zero * scale (GemLite's default); False
+    # stores the zero point and computes (q - zero) * scale.
+    fma_mode=(True, True, True, False),
+)
 
 
 def _codes(q, nbits):

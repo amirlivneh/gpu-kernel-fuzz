@@ -6,7 +6,7 @@ import json
 import math
 import random
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Optional
 
 import torch
 
@@ -35,6 +35,9 @@ class Case:
     layout: str  # "contiguous" or "padded"
     seed: int
     params: dict[str, Any] = field(default_factory=dict)
+    # Seed that picks the config of every @triton.autotune kernel the case
+    # launches (see tuning.py). None: autotune as usual.
+    tune: Optional[int] = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), sort_keys=True)

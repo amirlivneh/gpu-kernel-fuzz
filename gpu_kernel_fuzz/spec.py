@@ -83,6 +83,77 @@ class Tensor:
     int_range: Optional[tuple[int, int]] = None
 
 
+@dataclass(frozen=True)
+class Seed:
+    """A parameter that is a random seed (for example one that picks sequence
+    lengths or label positions). It has no simpler value, so shrinking leaves
+    it alone, and it is not counted in settings coverage."""
+
+    bits: int = 31
+
+
+class Params:
+    """The settings a kernel takes besides its tensors: flags, modes, scalar
+    options, block sizes, seeds.
+
+    Each keyword names a parameter and lists the values to try; a value
+    listed twice is drawn twice as often. The first value listed is the
+    simplest (usually the library's default): shrinking tries it, so a
+    reproducer only keeps the settings the failure needs. ``Seed()`` marks a
+    random seed.
+
+        params=Params(eps=(1e-6, 1e-5), in_place=(False, True), layout_seed=Seed(16))
+
+    A Params is called like the plain ``params(rng) -> dict`` functions it
+    replaces. Unlike them, it lets the fuzzer change one setting of a corpus
+    case at a time, simplify settings while shrinking, count which values ran
+    (settings coverage in the report), and treat each value as a coverage
+    feature, so the corpus keeps at least one case per value to mutate from.
+    """
+
+    def __init__(self, **space: Any) -> None:
+        for name, values in space.items():
+            if not isinstance(values, Seed) and not (isinstance(values, tuple) and values):
+                raise ValueError(f"param {name!r}: give a non-empty tuple of values or Seed()")
+        self.space: dict[str, Any] = space
+
+    def __call__(self, rng: Any) -> dict[str, Any]:
+        return {name: self._draw(name, rng) for name in self.space}
+
+    def _draw(self, name: str, rng: Any) -> Any:
+        values = self.space[name]
+        return rng.getrandbits(values.bits) if isinstance(values, Seed) else rng.choice(values)
+
+    def choices(self, name: str) -> tuple:
+        """Distinct values of a non-seed parameter, in the order listed."""
+        values = self.space[name]
+        return () if isinstance(values, Seed) else tuple(dict.fromkeys(values))
+
+    def settings(self) -> list[str]:
+        return [n for n, v in self.space.items() if not isinstance(v, Seed)]
+
+    def mutate(self, params: dict[str, Any], rng: Any) -> dict[str, Any]:
+        """Change one parameter to another of its values (a seed to new bits)."""
+        out = dict(params)
+        names = [n for n in self.space if isinstance(self.space[n], Seed) or len(self.choices(n)) > 1]
+        if not names:
+            return out
+        name = rng.choice(names)
+        if isinstance(self.space[name], Seed):
+            out[name] = self._draw(name, rng)
+        else:
+            others = [v for v in self.choices(name) if v != params.get(name)]
+            out[name] = rng.choice(others) if others else params.get(name)
+        return out
+
+
+def mutate_params(params_spec: Any, params: dict[str, Any], rng: Any) -> dict[str, Any]:
+    """One setting changed (Params), or a fresh draw (plain function)."""
+    if isinstance(params_spec, Params):
+        return params_spec.mutate(params, rng)
+    return params_spec(rng)
+
+
 @dataclass
 class Target:
     """One kernel under test.
@@ -100,7 +171,8 @@ class Target:
     dims: dict[str, Dim]
     dtypes: list[torch.dtype] = field(default_factory=lambda: [torch.float32, torch.float16, torch.bfloat16])
     tolerances: dict[torch.dtype, tuple[float, float]] = field(default_factory=dict)
-    # Optional scalar parameters, drawn per case: params(rng) -> dict.
+    # Settings passed to kernel and reference besides the tensors: a Params
+    # space (preferred, see Params), or a function params(rng) -> dict.
     params: Optional[Callable[[Any], dict[str, Any]]] = None
     values: tuple[str, ...] = VALUE_DISTRIBUTIONS
     # Exercise non-contiguous (row-padded) inputs as well as contiguous ones.

@@ -42,6 +42,7 @@ def write_reports(
                 "feedback": r.feedback,
                 "interpreter_coverage": r.interpreter_coverage,
                 "unlaunched_kernels": r.unlaunched_kernels,
+                "settings_coverage": r.settings_coverage(),
                 "findings": [
                     {**asdict(f), "case": asdict(f.case), "original": asdict(f.original)} for f in r.findings
                 ],
@@ -78,6 +79,7 @@ def write_reports(
                 f"| `{r.target}` | {r.feedback} | {c['kernel_lines']} | {c['host_lines']} | {c['mask_patterns']} | {c['features']} | {never} |"
             )
         lines.append("")
+    lines += _settings_lines(results)
     for r in results:
         if r.error:
             lines += [f"## {r.target}: setup error", "", "```", r.error, "```", ""]
@@ -89,7 +91,8 @@ def write_reports(
                 f"## {r.target}: {f.kind} #{i}" + (" (regression)" if f.regression else ""),
                 "",
                 f"Minimal case: dims `{f.case.dims}`, dtype `{f.case.dtype}`, layout `{f.case.layout}`, "
-                f"values `{f.case.values}`" + (f", params `{f.case.params}`" if f.case.params else ""),
+                f"values `{f.case.values}`" + (f", params `{f.case.params}`" if f.case.params else "")
+                + (f", autotune seed `{f.case.tune}`" if f.case.tune is not None else ""),
                 "",
                 f"Seen {f.hits} time(s) after shrinking, in dtypes {', '.join(f'`{d}`' for d in f.dtypes)}. "
                 f"Original case dims: `{f.original.dims}`.",
@@ -112,3 +115,33 @@ def write_reports(
     md_path = out_dir / "report.md"
     md_path.write_text("\n".join(lines))
     return json_path, md_path
+
+
+def _settings_lines(results: list[TargetResult]) -> list[str]:
+    """Settings coverage: parameter values and autotune configs each target ran."""
+    rows = []
+    for r in results:
+        cov = r.settings_coverage()
+        params = []
+        for name, entry in cov["params"].items():
+            run = len(entry["values_run"])
+            total = run + len(entry.get("never_run", []))
+            text = f"{name} {run}/{total}"
+            if entry.get("never_run"):
+                text += " (never: " + ", ".join(entry["never_run"]) + ")"
+            params.append(text)
+        configs = [
+            f"{k.rpartition('.')[2]} {v['configs_run']}/{v['configs_listed']}" for k, v in cov["autotune"].items()
+        ]
+        if params or configs:
+            rows.append(f"| `{r.target}` | {'; '.join(params) or '-'} | {'; '.join(configs) or '-'} |")
+    if not rows:
+        return []
+    return [
+        "Settings coverage (values run / declared; autotune configs run / listed):",
+        "",
+        "| Target | Parameters | Autotune configs |",
+        "|---|---|---|",
+        *rows,
+        "",
+    ]

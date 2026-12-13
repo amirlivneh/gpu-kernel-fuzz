@@ -18,7 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
-from gpu_kernel_fuzz import Dim, Target, Tensor
+from gpu_kernel_fuzz import Dim, Params, Seed, Target, Tensor
 from gpu_kernel_fuzz import reference as ref
 from gpu_kernel_fuzz.upstream import Flags, load_functions, returns, source_dir
 
@@ -159,12 +159,11 @@ def _empty_rows(lse, which, side, seed):
     return lse
 
 
-def _merge_params(rng):
-    return {
-        "empty": rng.choice(["none", "none", "prefix", "suffix", "both"]),
-        "empty_seed": rng.getrandbits(16),
-        "with_lse": rng.choice([True, False]),
-    }
+_merge_params = Params(
+    empty=("none", "none", "prefix", "suffix", "both"),
+    empty_seed=Seed(16),
+    with_lse=(True, False),
+)
 
 
 def merge_attn_states(prefix_output, prefix_lse, suffix_output, suffix_lse, empty, empty_seed, with_lse):
@@ -184,15 +183,13 @@ def merge_attn_states_ref(prefix_output, prefix_lse, suffix_output, suffix_lse, 
 
 
 # --- prefill attention (page size 1, packed varlen) --------------------------------
-def _prefill_params(rng):
-    window = rng.choice([0, 0, 0, 1, 7, 64])
-    return {
-        "nseq": rng.choice([1, 1, 2, 3, 5, 8]),
-        "split_seed": rng.getrandbits(16),
-        "causal": rng.choice([True, True, False]),
-        "window": window,
-        "sinks": rng.choice([False, False, True]),
-    }
+_prefill_params = Params(
+    nseq=(1, 1, 2, 3, 5, 8),
+    split_seed=Seed(16),
+    causal=(True, True, False),
+    window=(0, 0, 0, 1, 7, 64),
+    sinks=(False, False, True),
+)
 
 
 def _sinks(num_heads, seed):
@@ -267,16 +264,15 @@ def _paged_layout(num_tokens, num_blocks, block_size, nseq, seed):
     return q_lens, kv_lens, table
 
 
-def _unified_params(rng):
-    return {
-        "nseq": rng.choice([1, 2, 3, 4, 8]),
-        "layout_seed": rng.getrandbits(16),
-        "causal": rng.choice([True, True, True, False]),
-        "window": rng.choice([0, 0, 0, 1, 16, 100]),
-        "softcap": rng.choice([0.0, 0.0, 0.0, 30.0]),
-        "sinks": rng.choice([False, False, True]),
-        "split_kv": rng.choice([False, True]),
-    }
+_unified_params = Params(
+    nseq=(1, 2, 3, 4, 8),
+    layout_seed=Seed(16),
+    causal=(True, True, True, False),
+    window=(0, 0, 0, 1, 16, 100),
+    softcap=(0.0, 0.0, 0.0, 30.0),
+    sinks=(False, False, True),
+    split_kv=(False, True),
+)
 
 
 def _gather_kv(cache, table_row, n):
@@ -349,16 +345,15 @@ def unified_attention_ref(q, key_cache, value_cache, nseq, layout_seed, causal, 
 _COMPUTE = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}
 
 
-def _moe_params(rng):
-    return {
-        "top_k": rng.choice([1, 2, 2, 4]),
-        "mul_routed_weight": rng.choice([True, False]),
-        "int8_weights": rng.choice([False, False, True]),
-        "BLOCK_SIZE_M": rng.choice([16, 32, 64]),
-        "BLOCK_SIZE_N": rng.choice([16, 32, 64]),
-        "BLOCK_SIZE_K": rng.choice([16, 32, 64]),
-        "GROUP_SIZE_M": rng.choice([1, 8]),
-    }
+_moe_params = Params(
+    top_k=(1, 2, 2, 4),
+    mul_routed_weight=(True, False),
+    int8_weights=(False, False, True),
+    BLOCK_SIZE_M=(16, 32, 64),
+    BLOCK_SIZE_N=(16, 32, 64),
+    BLOCK_SIZE_K=(16, 32, 64),
+    GROUP_SIZE_M=(1, 8),
+)
 
 
 def _int8_weights(w):
@@ -419,13 +414,12 @@ def quant_ref(x):
     return ref.quant_units_ref(x, 127.0)
 
 
-def _scaled_mm_params(rng):
-    return {
-        "per_token": rng.choice([True, False]),
-        "per_channel": rng.choice([True, False]),
-        "bias": rng.choice([True, False]),
-        "heuristic": rng.choice([True, False]),
-    }
+_scaled_mm_params = Params(
+    per_token=(True, False),
+    per_channel=(True, False),
+    bias=(True, False),
+    heuristic=(True, False),
+)
 
 
 def _int8_operands(a, b, per_token, per_channel):
@@ -488,8 +482,7 @@ def _awq_weight(codes, zeros, scales, group_size):
     return ((codes.double() - z.double()) * s).to(scales.device)
 
 
-def _awq_params(rng):
-    return {"split_k_iters": rng.choice([1, 2, 4, 8])}
+_awq_params = Params(split_k_iters=(1, 2, 4, 8))
 
 
 def awq_dequantize(codes, zeros, scales):

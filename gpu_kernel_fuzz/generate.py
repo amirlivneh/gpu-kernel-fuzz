@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 
 from .case import Case, dtype_name, numel
-from .spec import Dim, Target
+from .spec import Dim, Target, mutate_params
 
 SMALL_PRIMES = (3, 5, 7, 11, 13, 17, 31, 61, 127, 251, 509, 1021, 2039)
 
@@ -44,6 +44,7 @@ def sample_case(target: Target, rng: random.Random) -> Case:
         layout=rng.choice(layouts),
         seed=rng.getrandbits(31),
         params=target.params(rng) if target.params else {},
+        tune=rng.getrandbits(31),
     )
 
 
@@ -84,24 +85,36 @@ def _mutate_dim(value: int, dim: Dim, rng: random.Random) -> int:
 
 
 def mutate_case(target: Target, base: Case, rng: random.Random) -> Case:
-    """A new case derived from a corpus case by one or two small changes."""
+    """A new case derived from a corpus case by one or two small changes.
+
+    Sizes, dtype, layout and value distribution are the tensor side; settings
+    (one parameter at a time for a Params space) and the autotune config seed
+    are the rest. Targets with settings spend a quarter of their mutations on
+    them.
+    """
     dims = dict(base.dims)
     dtype, values, layout = base.dtype, base.values, base.layout
     params = dict(base.params)
+    tune = base.tune
     mutated_dim = None
+    settings_share = 0.25 if target.params else 0.0
     for _ in range(rng.choice((1, 1, 2))):
         roll = rng.random()
-        if roll < 0.6 and dims:
-            mutated_dim = rng.choice(sorted(dims))
-            dims[mutated_dim] = _mutate_dim(dims[mutated_dim], target.dims[mutated_dim], rng)
-        elif roll < 0.7:
-            dtype = dtype_name(rng.choice(target.dtypes))
-        elif roll < 0.8 and target.noncontiguous:
-            layout = "padded" if layout == "contiguous" else "contiguous"
-        elif roll < 0.9:
-            values = rng.choice(target.values)
-        elif target.params:
-            params = target.params(rng)
+        if roll < settings_share:
+            params = mutate_params(target.params, params, rng)
+        elif roll < settings_share + 0.08:
+            tune = rng.getrandbits(31)
+        else:
+            roll = (roll - settings_share - 0.08) / (1.0 - settings_share - 0.08)
+            if roll < 0.65 and dims:
+                mutated_dim = rng.choice(sorted(dims))
+                dims[mutated_dim] = _mutate_dim(dims[mutated_dim], target.dims[mutated_dim], rng)
+            elif roll < 0.77:
+                dtype = dtype_name(rng.choice(target.dtypes))
+            elif roll < 0.89 and target.noncontiguous:
+                layout = "padded" if layout == "contiguous" else "contiguous"
+            else:
+                values = rng.choice(target.values)
     return Case(
         target=target.name,
         dims=_fit(target, dims, keep=mutated_dim),
@@ -110,4 +123,5 @@ def mutate_case(target: Target, base: Case, rng: random.Random) -> Case:
         layout=layout,
         seed=rng.getrandbits(31),
         params=params,
+        tune=tune if tune is not None else rng.getrandbits(31),
     )

@@ -346,6 +346,20 @@ def _backward_code(target: Target, kind: str, case: Case, kfn: str, rfn: str, ap
     ]
 
 
+def _autotune_pins(target: Target, case: Case) -> list[str]:
+    """Lines pinning the autotune configs the case ran (empty if none)."""
+    if case.tune is None:
+        return []
+    from .oracle import check
+    from .tuning import pin_code
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    try:
+        return pin_code(check(target, case, device).configs)
+    except Exception:  # noqa: BLE001 - a reproducer without pins is still useful
+        return []
+
+
 def make_script(target: Target, case: Case, kind: str) -> ReproResult:
     module = sys.modules[target.kernel.__module__]
     imports, defs, order = _module_parts(module)
@@ -355,6 +369,7 @@ def make_script(target: Target, case: Case, kind: str) -> ReproResult:
     import_lines = ["import torch"] + [imports[n][0] for n in need_imports if n != "torch"]
     def_src = [defs[n][0] for n in order if n in need_defs]
     code = (_backward_code if target.mode == "backward" else _forward_code)(target, kind, case, kfn, rfn, api)
+    pins = _autotune_pins(target, case)
     script = "\n".join(
         [
             "\n".join(import_lines),
@@ -363,6 +378,7 @@ def make_script(target: Target, case: Case, kind: str) -> ReproResult:
             "\n\n\n".join(def_src),
             "",
             "",
+            *(["\n".join(pins), "", ""] if pins else []),
             'device = "cuda" if torch.cuda.is_available() else "cpu"  # on CPU, run with TRITON_INTERPRET=1',
             "",
             "",

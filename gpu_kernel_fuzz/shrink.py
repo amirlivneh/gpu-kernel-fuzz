@@ -7,7 +7,7 @@ from typing import Callable
 
 from .case import Case
 from .oracle import Verdict
-from .spec import Target
+from .spec import Params, Target
 
 
 def _smaller_values(current: int, lo: int) -> list[int]:
@@ -50,6 +50,16 @@ def shrink(
                 v = still_fails(simpler)
                 if v:
                     best, best_v, improved = simpler, v, True
+        # Put settings back to their defaults where the failure does not need them.
+        if isinstance(target.params, Params):
+            for name in target.params.settings():
+                default = target.params.space[name][0]
+                if attempts >= max_attempts or name not in best.params or best.params[name] == default:
+                    continue
+                cand = replace(best, params={**best.params, name: default})
+                v = still_fails(cand)
+                if v:
+                    best, best_v, improved = cand, v, True
         for name in sorted(best.dims):
             dim = target.dims[name]
             if dim.choices:

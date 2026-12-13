@@ -17,7 +17,7 @@ error the format allows from the error a bug adds:
 
 import torch
 
-from gpu_kernel_fuzz import Dim, Target, Tensor
+from gpu_kernel_fuzz import Dim, Params, Target, Tensor
 
 from torchao.prototype.blockwise_fp8_inference.kernels import fp8_blockwise_act_quant
 from torchao.prototype.blockwise_fp8_training import kernels as fp8_training
@@ -43,8 +43,7 @@ def _abs_mm(a, b):
 
 
 # --- HQQ int4 x fp16/bf16 GEMM (W ~ (q - zero) * scale per K group) ----------
-def _hqq_group_params(rng):
-    return {"group_size": rng.choice([32, 64, 128]), "signed": rng.choice([False, True])}
+_hqq_group_params = Params(group_size=(32, 64, 128), signed=(False, True))
 
 
 def _hqq_codes(q, signed):
@@ -121,8 +120,7 @@ def int8_mm_ref(A, B, row_scale, col_scale, scalar_col_scale):
 
 
 # --- float8 blockwise quantizers ------------------------------------------------
-def _block_params(rng):
-    return {"block_size": rng.choice([64, 128, 256])}
+_block_params = Params(block_size=(64, 128, 256))
 
 
 def _rows_of_blocks(t, block_size):
@@ -315,7 +313,7 @@ TARGETS = [
         # The int32 accumulation is exact; only the two scale multiplies and
         # the output cast round.
         tolerances={torch.float32: (1e-30, 1e-6), torch.float16: (1e-30, 1.5e-3), torch.bfloat16: (1e-30, 1.2e-2)},
-        params=lambda rng: {"scalar_col_scale": rng.random() < 0.25},
+        params=Params(scalar_col_scale=(False, False, False, True)),
         description="int8 x int8 -> int32 GEMM, scaled by per-row and per-column (or scalar) scales",
     ),
     Target(

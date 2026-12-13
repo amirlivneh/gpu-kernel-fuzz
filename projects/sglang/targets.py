@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import torch
 import triton.language as tl
 
-from gpu_kernel_fuzz import Dim, Target, Tensor
+from gpu_kernel_fuzz import Dim, Params, Seed, Target, Tensor
 from gpu_kernel_fuzz import reference as ref
 from gpu_kernel_fuzz.upstream import Flags, load_functions, returns, source_dir
 
@@ -137,8 +137,7 @@ def _empty_rows(lse, which, side, seed):
     return lse
 
 
-def _merge_params(rng):
-    return {"empty": rng.choice(["none", "none", "prefix", "suffix", "both"]), "empty_seed": rng.getrandbits(16)}
+_merge_params = Params(empty=("none", "none", "prefix", "suffix", "both"), empty_seed=Seed(16))
 
 
 def merge_state(prefix_output, prefix_lse, suffix_output, suffix_lse, empty, empty_seed):
@@ -154,8 +153,7 @@ def merge_state_ref(prefix_output, prefix_lse, suffix_output, suffix_lse, empty,
 
 
 # --- prefill attention (page size 1, packed varlen) ------------------------------
-def _attn_params(rng):
-    return {"nseq": rng.choice([1, 1, 2, 3, 5, 8]), "split_seed": rng.getrandbits(16), "causal": rng.choice([True, False])}
+_attn_params = Params(nseq=(1, 1, 2, 3, 5, 8), split_seed=Seed(16), causal=(True, False))
 
 
 def prefill_attention(q, k, v, nseq, split_seed, causal):
@@ -185,8 +183,7 @@ def _decode_layout(num_slots, batch, seed):
     return lengths, perm
 
 
-def _decode_params(rng):
-    return {"max_kv_splits": rng.choice([1, 2, 4, 8, 16]), "layout_seed": rng.getrandbits(16), "logit_cap": rng.choice([0.0, 0.0, 30.0])}
+_decode_params = Params(max_kv_splits=(1, 2, 4, 8, 16), layout_seed=Seed(16), logit_cap=(0.0, 0.0, 30.0))
 
 
 def decode_attention(q, k_buffer, v_buffer, max_kv_splits, layout_seed, logit_cap):
@@ -229,15 +226,14 @@ def decode_attention_ref(q, k_buffer, v_buffer, max_kv_splits, layout_seed, logi
 
 
 # --- fused MoE expert GEMM ---------------------------------------------------------
-def _moe_params(rng):
-    return {
-        "top_k": rng.choice([1, 2, 2, 4]),
-        "mul_routed_weight": rng.choice([True, False]),
-        "BLOCK_SIZE_M": rng.choice([16, 32, 64]),
-        "BLOCK_SIZE_N": rng.choice([16, 32, 64]),
-        "BLOCK_SIZE_K": rng.choice([16, 32, 64]),
-        "GROUP_SIZE_M": rng.choice([1, 8]),
-    }
+_moe_params = Params(
+    top_k=(1, 2, 2, 4),
+    mul_routed_weight=(True, False),
+    BLOCK_SIZE_M=(16, 32, 64),
+    BLOCK_SIZE_N=(16, 32, 64),
+    BLOCK_SIZE_K=(16, 32, 64),
+    GROUP_SIZE_M=(1, 8),
+)
 
 
 _COMPUTE = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}
@@ -264,8 +260,7 @@ def fused_moe_gemm_ref(a, w, router_logits, top_k, mul_routed_weight, **config):
     return ref.moe_gemm_ref(a, w, weights, ids, mul_routed_weight)
 
 
-def _sum_params(rng):
-    return {"routed_scaling_factor": rng.choice([1.0, 1.0, 2.5])}
+_sum_params = Params(routed_scaling_factor=(1.0, 1.0, 2.5))
 
 
 def moe_sum_reduce(x, routed_scaling_factor):
