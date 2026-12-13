@@ -110,7 +110,9 @@ chain if it ever breaks. Set the repository variable `CONTINUOUS_FUZZING` to
    is reported as a **regression** in that commit.
 4. Fuzzes new cases for 4 h 50 min of wall-clock time (`seconds_per_project`,
    default 17400), backward targets included, with one process per target on
-   every core of the runner (`run --jobs 0`). A manual run can give a shorter
+   every core of the runner (`run --jobs 0`). Large projects are split over
+   several jobs (`run --shard I/N`), 17 jobs in all, to stay under the Free
+   plan's 20 concurrent jobs. A manual run can give a shorter
    `seconds_per_project`, or clear it and give `seconds_per_target` instead;
    it starts the chain only when `continuous` is ticked.
 5. Writes the report to the job summary and uploads it as an artifact.
@@ -145,10 +147,12 @@ chain if it ever breaks. Set the repository variable `CONTINUOUS_FUZZING` to
    changed. `gpu-kernel-fuzz prioritize-issues --repo OWNER/NAME` labels
    existing issues that have none, from their bodies.
 7. Saves the grown corpus (`corpus/<project>/<target>.jsonl`) to the
-   GitHub Actions cache, one entry per project per run; the next run restores
-   the most recent one. Nothing is committed. A cache entry that goes unused
-   for 7 days is evicted, which the 6-hour schedule prevents. To copy a
-   corpus locally, download the newest `corpus-<project>-*` entry from the
+   GitHub Actions cache: each shard uploads the files of the targets it
+   fuzzed, and the `merge-corpus` job lays them over the previous corpus and
+   saves one `corpus-all-*` entry per run, which the next run restores.
+   Nothing is committed. A cache entry that goes unused for 7 days is
+   evicted, which the back-to-back runs prevent. To copy a corpus locally,
+   download the newest `corpus-all-*` entry from the
    repository's Actions > Caches page, or run the fuzzer locally with
    `--corpus`.
 

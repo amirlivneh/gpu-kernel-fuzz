@@ -38,7 +38,7 @@ concurrency:
 
 jobs:
   fuzz:
-    name: fuzz ${{ matrix.project }}
+    name: fuzz ${{ matrix.project }} ${{ matrix.shard }}/${{ matrix.shards }}
     # Set the repository variable GPU_RUNNER to a GPU runner label (a GitHub
     # GPU larger runner or a self-hosted machine) to fuzz on real hardware.
     # Without it, kernels run on CPU through Triton's interpreter.
@@ -46,19 +46,53 @@ jobs:
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || '355') }}
     strategy:
       fail-fast: false
+      # Large projects are split over several jobs (shard I of N fuzzes every
+      # Nth target), so up to 17 jobs fuzz at once: the Free plan runs 20
+      # jobs at a time, which leaves room for ci and the jobs below. Each job
+      # fuzzes up to 4 targets at once, one per runner core. Shard counts
+      # follow the CPU target counts (liger 12, unsloth 21, vllm 9, sglang 8,
+      # torchao 8, gemlite 5, fla 1, flaggems 0).
       matrix:
-        project: [liger-kernel, unsloth, flash-linear-attention, flaggems, vllm, sglang, torchao, gemlite]
+        include:
+          - {project: liger-kernel, shard: 0, shards: 3}
+          - {project: liger-kernel, shard: 1, shards: 3}
+          - {project: liger-kernel, shard: 2, shards: 3}
+          - {project: unsloth, shard: 0, shards: 5}
+          - {project: unsloth, shard: 1, shards: 5}
+          - {project: unsloth, shard: 2, shards: 5}
+          - {project: unsloth, shard: 3, shards: 5}
+          - {project: unsloth, shard: 4, shards: 5}
+          - {project: flash-linear-attention, shard: 0, shards: 1}
+          - {project: flaggems, shard: 0, shards: 1}
+          - {project: vllm, shard: 0, shards: 2}
+          - {project: vllm, shard: 1, shards: 2}
+          - {project: sglang, shard: 0, shards: 2}
+          - {project: sglang, shard: 1, shards: 2}
+          - {project: torchao, shard: 0, shards: 2}
+          - {project: torchao, shard: 1, shards: 2}
+          - {project: gemlite, shard: 0, shards: 1}
     steps:
       - uses: actions/checkout@v4
 
-      # The corpus lives in the Actions cache, one entry per project per run.
-      # restore-keys picks the most recent entry for this project.
+      # The corpus lives in the Actions cache, one entry for all projects per
+      # run, written by the merge-corpus job. restore-keys picks the most
+      # recent one.
       - name: Restore corpus
         id: corpus
         uses: actions/cache/restore@v4
         with:
+          path: corpus
+          key: corpus-all-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: corpus-all-
+
+      # First run after sharding: fall back to this project's own entry from
+      # before (cached under a different path, hence a separate step).
+      - name: Restore corpus from before sharding
+        if: steps.corpus.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@v4
+        with:
           path: corpus/${{ matrix.project }}
-          key: corpus-${{ matrix.project }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: corpus-${{ matrix.project }}-none
           restore-keys: corpus-${{ matrix.project }}-
 
       - name: Show corpus size
@@ -106,6 +140,7 @@ jobs:
             --out out/${{ matrix.project }} \
             ${{ (github.event_name == 'schedule' || inputs.seconds_per_project) && format('--total-seconds {0}', inputs.seconds_per_project || '17400') || format('--seconds {0}', inputs.seconds_per_target || '300') }} \
             --jobs 0 \
+            --shard ${{ matrix.shard }}/${{ matrix.shards }} \
             --iterations 100000000 \
             --seed ${{ github.run_number }} \
             --upstream-commit ${{ steps.upstream.outputs.commit }} \
@@ -114,7 +149,7 @@ jobs:
           if [ -f out/${{ matrix.project }}/report.md ]; then
             cat out/${{ matrix.project }}/report.md >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "${{ matrix.project }}: skipped (needs a GPU runner)" >> "$GITHUB_STEP_SUMMARY"
+            echo "${{ matrix.project }} ${{ matrix.shard }}/${{ matrix.shards }}: skipped (needs a GPU runner, or no targets in this shard)" >> "$GITHUB_STEP_SUMMARY"
           fi
           # 0 = clean, 1 = findings (reported in the summary and artifacts),
           # anything else = the harness itself failed.
@@ -137,16 +172,63 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: report-${{ matrix.project }}
+          name: report-${{ matrix.project }}-${{ matrix.shard }}
           path: out/${{ matrix.project }}
           if-no-files-found: ignore
 
+      # Hand this shard's corpus files (only the targets it fuzzed) to the
+      # merge-corpus job.
+      - name: Collect this shard's corpus
+        if: always() && hashFiles(format('out/{0}/findings.json', matrix.project)) != ''
+        run: |
+          mkdir -p corpus-shard/${{ matrix.project }}
+          jq -r '.targets[].target' out/${{ matrix.project }}/findings.json | while read -r t; do
+            f="corpus/${{ matrix.project }}/$t.jsonl"
+            if [ -f "$f" ]; then cp "$f" corpus-shard/${{ matrix.project }}/; fi
+          done
+          ls -l corpus-shard/${{ matrix.project }}
+
+      - name: Upload this shard's corpus
+        if: always() && hashFiles(format('corpus-shard/{0}/*.jsonl', matrix.project)) != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-shard-${{ matrix.project }}-${{ matrix.shard }}
+          path: corpus-shard
+          retention-days: 7
+
+  # Merge the shards' corpus files over the previous corpus and save the
+  # result as the one cache entry the next run restores. Each target's file
+  # comes from the one shard that fuzzed it; a shard that failed to upload
+  # leaves its targets' previous files in place.
+  merge-corpus:
+    needs: fuzz
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Restore previous corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: corpus
+          key: corpus-all-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: corpus-all-
+
+      - name: Download shard corpora
+        continue-on-error: true  # no shard uploaded anything
+        uses: actions/download-artifact@v4
+        with:
+          pattern: corpus-shard-*
+          path: corpus
+          merge-multiple: true
+
+      - name: Show corpus size
+        run: find corpus -name '*.jsonl' 2>/dev/null | sort | xargs -r wc -l || true
+
       - name: Save corpus
-        if: always() && hashFiles(format('corpus/{0}/*.jsonl', matrix.project)) != ''
+        if: hashFiles('corpus/**/*.jsonl') != ''
         uses: actions/cache/save@v4
         with:
-          path: corpus/${{ matrix.project }}
-          key: corpus-${{ matrix.project }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: corpus
+          key: corpus-all-${{ github.run_id }}-${{ github.run_attempt }}
 
   # Corpus growth dashboard. Collects every report-<project> artifact of this
   # workflow that is not yet in the history (so it backfills on its first run
@@ -220,7 +302,7 @@ jobs:
   # one is already waiting (e.g. queued by the schedule) or the chain is
   # paused with the repository variable CONTINUOUS_FUZZING=false.
   next-run:
-    needs: [fuzz, dashboard]
+    needs: [fuzz, merge-corpus, dashboard]
     if: always() && (github.event_name == 'schedule' || inputs.continuous) && vars.CONTINUOUS_FUZZING != 'false'
     runs-on: ubuntu-latest
     permissions:
