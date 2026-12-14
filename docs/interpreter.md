@@ -1,0 +1,53 @@
+# Running on the Triton CPU interpreter
+
+GitHub's standard runners have no GPU. Without one, Triton kernels run on
+CPU through Triton's interpreter (`TRITON_INTERPRET=1`). That still finds
+masking, stride and indexing bugs, but not hardware-specific bugs, and the
+sanitizer step is skipped.
+
+The interpreter has gaps that make correct kernels crash or return garbage on
+CPU (checked on Triton 3.2 through 3.9): `triton.language.extra.libdevice`
+functions return `None`, Python float arguments are not turned into fp32
+scalars, bfloat16 arithmetic, comparisons, reductions, `tl.dot`, `tl.fma`,
+`tl.atomic_add` and casts from integer or fp16 types operate on the raw 16-bit
+patterns, and float downcasts truncate (fp32 to bf16) or round without
+carrying into the exponent (fp32 31.08 to fp8 e4m3 gave 16, not 32); float8
+casts also overflow 448 into 256 and turn NaN into 384. Without a GPU,
+`triton.runtime.driver.active` raises "0 active drivers", `tl.range` loop
+variables are Python ints rather than int32 scalars, and `@triton.autotune`
+benchmarks every config through the interpreter.
+`gpu_kernel_fuzz/interpreter_compat.py` patches these in the fuzzer's process
+before a project is loaded: casts go through PyTorch with the GPU's rounding
+and saturation, a CPU driver answers target and device-property queries, and
+autotune picks one config per tuning key from a stable hash, so different
+shapes exercise different configs and a replayed case gets the same one.
+libdevice functions are
+computed with PyTorch, so the GPU's lower-accuracy `fast_*` variants are not
+modeled.
+
+## Coverage feedback
+
+With `TRITON_INTERPRET=1`, kernel bodies run as ordinary Python, so the
+fuzzer traces them (`gpu_kernel_fuzz/coverage.py`). Each case yields
+features:
+
+- line-to-line transitions in `@triton.jit` kernels and in the project's host
+  code (the wrapper that picks block sizes and which kernel to launch), with
+  AFL-style hit-count buckets so loop trip counts 1, 2, 3, 4-7, ... differ;
+- for each `tl.load` / `tl.store` site, whether its mask was full, partial or
+  empty. Masks are array operations under the interpreter, not branches, so
+  line coverage alone cannot tell a full tile from a ragged tail tile.
+
+A passing case is kept in the corpus only if it adds a feature (dtype,
+layout, each setting value and each autotune config count as features).
+Half of the new cases are mutations of corpus cases (a dim moved by one,
+doubled, halved or snapped to a power-of-two edge; dtype, layout, values,
+one setting or the autotune config changed). The report lists coverage per target and any `@triton.jit`
+function, defined next to a kernel that ran, that never ran. That is how we
+found that Liger's multi-block softmax (rows over 65,536) and its fused
+gate-up SwiGLU (a separate API, used by the Megatron integration) were never
+exercised.
+
+`--feedback` picks the mode: `auto` (default: `interpreter` on CPU,
+`input-class` elsewhere), `interpreter` or `input-class`. To compare the two:
+`python scripts/compare-feedback.py example-softmax:softmax_tail_bug liger-kernel:softmax`.
