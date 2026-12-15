@@ -370,6 +370,10 @@ class CoverageTracer:
         return restore
 
     # -- reporting -----------------------------------------------------------
+    def kernel_roots(self) -> list[str]:
+        """Top-level package directory of every kernel that ran."""
+        return sorted({_top_package_dir(f).rstrip(os.sep) for f, _ in self.launched})
+
     def unlaunched_kernels(self) -> list[str]:
         """@triton.jit functions defined next to a kernel that ran, but never run themselves."""
         defined: set[tuple[str, str]] = set()

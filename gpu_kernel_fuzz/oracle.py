@@ -16,6 +16,24 @@ from .spec import DEFAULT_GRAD_TOLERANCES, DEFAULT_TOLERANCES, Target
 _LAYOUT_REJECTION = re.compile(r"contiguous|view size is not compatible|stride", re.IGNORECASE)
 
 
+def _rejects_layout(case: Case, exc: BaseException) -> bool:
+    """Whether an exception is the kernel loudly refusing a non-contiguous input.
+
+    That is a documented limitation, not a bug: an error that names
+    contiguity or strides, or a failed assertion (the usual
+    ``assert x.is_contiguous()``), on a padded case. Silently wrong answers
+    on such inputs are still caught.
+    """
+    if case.layout != "padded":
+        return False
+    seen = 0
+    while exc is not None and seen < 8:
+        if isinstance(exc, AssertionError) or _LAYOUT_REJECTION.search(str(exc)):
+            return True
+        exc, seen = exc.__cause__ or exc.__context__, seen + 1
+    return False
+
+
 @dataclass
 class Verdict:
     ok: bool
@@ -162,9 +180,7 @@ def _check(target: Target, case: Case, device: str, tracer, violations: list) ->
         memory = _memory_verdict(violations, traceback.format_exc(limit=6))
         if memory:
             return memory, features
-        # Loudly refusing a non-contiguous input is a documented limitation,
-        # not a bug. Silently wrong answers on such inputs are still caught.
-        if case.layout == "padded" and _LAYOUT_REJECTION.search(str(exc)):
+        if _rejects_layout(case, exc):
             return Verdict(True, "invalid", f"kernel rejects non-contiguous input: {exc}"), features
         return Verdict(False, "exception", traceback.format_exc(limit=6)), features
 
@@ -318,7 +334,7 @@ def _check_backward(target: Target, case: Case, device: str, tracer, violations:
         memory = _memory_verdict(violations, traceback.format_exc(limit=6))
         if memory:
             return memory, features
-        if case.layout == "padded" and _LAYOUT_REJECTION.search(str(exc)):
+        if _rejects_layout(case, exc):
             return Verdict(True, "invalid", f"kernel rejects non-contiguous input: {exc}"), features
         return Verdict(False, "exception", traceback.format_exc(limit=6)), features
 

@@ -17,3 +17,7 @@ bug_report:
     reproduce: Reproduce
     environment: Versions
   env_command: python -m liger_kernel.env_report
+# Kernel inventory (which upstream kernels the targets run): leave out the
+# Huawei Ascend NPU backend, which never runs on a GPU or the CPU interpreter.
+kernels:
+  exclude: ["_ascend"]

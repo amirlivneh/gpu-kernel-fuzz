@@ -36,13 +36,22 @@ features:
   AFL-style hit-count buckets so loop trip counts 1, 2, 3, 4-7, ... differ;
 - for each `tl.load` / `tl.store` site, whether its mask was full, partial or
   empty. Masks are array operations under the interpreter, not branches, so
-  line coverage alone cannot tell a full tile from a ragged tail tile.
+  line coverage alone cannot tell a full tile from a ragged tail tile;
+- for each `tl.where`, whether it took one side, the other or both.
+
+Tracing uses `sys.monitoring` on Python 3.12 and later (about no overhead),
+and `sys.settrace` before that (`GKF_SETTRACE=1` forces it).
 
 A passing case is kept in the corpus only if it adds a feature (dtype,
 layout, each setting value and each autotune config count as features).
 Half of the new cases are mutations of corpus cases (a dim moved by one,
 doubled, halved or snapped to a power-of-two edge; dtype, layout, values,
-one setting or the autotune config changed). The report lists coverage per target and any `@triton.jit`
+one setting, the view or the autotune config changed, or the dims of a
+second corpus case spliced in). Parents are picked by energy: cases that hold
+rare features and run fast get more mutations (after Entropic). One draw in
+five takes a size from a dictionary of the integer constants the kernels
+were launched with and the literals in their source, at that size and one
+either side. The report lists coverage per target and any `@triton.jit`
 function, defined next to a kernel that ran, that never ran. That is how we
 found that Liger's multi-block softmax (rows over 65,536) and its fused
 gate-up SwiGLU (a separate API, used by the Megatron integration) were never

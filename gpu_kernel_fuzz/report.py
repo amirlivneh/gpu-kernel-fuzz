@@ -7,7 +7,8 @@ import shlex
 from dataclasses import asdict
 from pathlib import Path
 
-from .project import Project
+from . import inventory
+from .project import Project, load_meta
 from .runner import TargetResult
 
 
@@ -21,6 +22,11 @@ def write_reports(
     bug_report: dict | None = None,
 ) -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
+    roots = sorted({root for r in results for root in r.kernel_roots})
+    inv = None
+    if roots:
+        launched = {k for r in results for k in r.launched_kernels}
+        inv = inventory.summarize(roots, launched, load_meta(project.path).get("kernels"))
     data = {
         "project": project.name,
         "repo": project.repo,
@@ -28,6 +34,7 @@ def write_reports(
         "upstream_commit": upstream_commit,
         "environment": environment or {},
         "bug_report": bug_report or {},
+        "inventory": inv,
         "targets": [
             {
                 "target": r.target,
@@ -42,6 +49,8 @@ def write_reports(
                 "feedback": r.feedback,
                 "interpreter_coverage": r.interpreter_coverage,
                 "unlaunched_kernels": r.unlaunched_kernels,
+                "launched_kernels": r.launched_kernels,
+                "size_dictionary": r.size_dictionary,
                 "settings_coverage": r.settings_coverage(),
                 "findings": [
                     {**asdict(f), "case": asdict(f.case), "original": asdict(f.original)} for f in r.findings
@@ -69,17 +78,18 @@ def write_reports(
         lines += [
             "Interpreter coverage (all cases run, corpus replay included):",
             "",
-            "| Target | Feedback | Kernel lines | Host lines | Mask patterns | Features | Kernels never launched |",
-            "|---|---|---|---|---|---|---|",
+            "| Target | Feedback | Kernel lines | Host lines | Mask patterns | Select patterns | Features | Kernels never launched |",
+            "|---|---|---|---|---|---|---|---|",
         ]
         for r in covered:
             c = r.interpreter_coverage
             never = ", ".join(f"`{k}`" for k in r.unlaunched_kernels) or "none"
             lines.append(
-                f"| `{r.target}` | {r.feedback} | {c['kernel_lines']} | {c['host_lines']} | {c['mask_patterns']} | {c['features']} | {never} |"
+                f"| `{r.target}` | {r.feedback} | {c['kernel_lines']} | {c['host_lines']} | {c['mask_patterns']} | {c.get('select_patterns', 0)} | {c['features']} | {never} |"
             )
         lines.append("")
     lines += _settings_lines(results)
+    lines += _inventory_lines(inv)
     for r in results:
         if r.error:
             lines += [f"## {r.target}: setup error", "", "```", r.error, "```", ""]
@@ -114,6 +124,23 @@ def write_reports(
     md_path = out_dir / "report.md"
     md_path.write_text("\n".join(lines))
     return json_path, md_path
+
+
+def _inventory_lines(inv: dict | None) -> list[str]:
+    """Kernel inventory: how many of the project's Triton kernels these targets ran."""
+    if not inv or not inv["total"]:
+        return []
+    lines = [
+        f"Kernel inventory: {inv['ran']} of {inv['total']} Triton kernels in the scanned packages ran "
+        f"({100 * inv['ran'] / inv['total']:.0f}%). Files with kernels that never ran in this report:",
+        "",
+    ]
+    for path, names in sorted(inv["never_run"].items(), key=lambda kv: (-len(kv[1]), kv[0]))[:40]:
+        shown = ", ".join(f"`{n}`" for n in names[:6]) + (f" and {len(names) - 6} more" if len(names) > 6 else "")
+        lines.append(f"- `{path}` ({len(names)}): {shown}")
+    if len(inv["never_run"]) > 40:
+        lines.append(f"- and {len(inv['never_run']) - 40} more files")
+    return lines + [""]
 
 
 def _settings_lines(results: list[TargetResult]) -> list[str]:

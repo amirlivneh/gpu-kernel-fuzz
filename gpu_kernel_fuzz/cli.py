@@ -217,6 +217,14 @@ def cmd_run(args) -> int:
         environment=environment, bug_report=bug_report,
     )
     total = sum(len(r.findings) for r in results)
+    try:
+        import json
+
+        inv = json.loads(json_path.read_text()).get("inventory")
+        if inv and inv["total"]:
+            print(f"kernel inventory: {inv['ran']} of {inv['total']} Triton kernels ran ({100 * inv['ran'] / inv['total']:.0f}%)")
+    except (OSError, ValueError, KeyError):
+        pass
     print(f"{total} finding(s). Report: {md_path}")
     if errors:
         print(f"setup error in {len(errors)} target(s): {', '.join(r.target for r in errors)}", file=sys.stderr)

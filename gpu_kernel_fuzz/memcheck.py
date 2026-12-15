@@ -128,7 +128,9 @@ class _Launch:
     def pid(self) -> tuple[int, tuple]:
         idx = getattr(self.builder, "grid_idx", None) or (0, 0, 0)
         dim = getattr(self.builder, "grid_dim", None) or (1, 1, 1)
-        return idx[0] + dim[0] * (idx[1] + dim[1] * idx[2]), tuple(idx)
+        idx = tuple(_as_int(v) for v in idx)
+        dim = tuple(_as_int(v, 1) for v in dim)
+        return idx[0] + dim[0] * (idx[1] + dim[1] * idx[2]), idx
 
     def check(self, op: str, ptrs, mask, value=None):
         """Bounds-check one access; returns the mask to use (narrowed if needed)."""
@@ -316,6 +318,25 @@ def watch(constants: Optional[set] = None) -> Iterator[list]:
         yield found
     finally:
         _violations, _constants = previous
+
+
+def _as_int(value, default: int = 0) -> int:
+    """A grid index or size as a plain int (grid lambdas can return wrapped values)."""
+    for _ in range(4):
+        if isinstance(value, (int, np.integer)):
+            return int(value)
+        if hasattr(value, "value"):  # tl.constexpr or an interpreter tensor
+            value = value.value
+        elif hasattr(value, "handle"):
+            value = value.handle
+        elif hasattr(value, "data"):
+            value = np.asarray(value.data).reshape(-1)[0]
+        else:
+            break
+    try:
+        return int(value)
+    except Exception:  # noqa: BLE001
+        return default
 
 
 def _note_constants(executor, args, kwargs) -> None:

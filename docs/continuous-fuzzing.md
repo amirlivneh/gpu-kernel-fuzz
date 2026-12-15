@@ -14,7 +14,7 @@ chain if it ever breaks. Set the repository variable `CONTINUOUS_FUZZING` to
 4. Fuzzes new cases for 4 h 50 min of wall-clock time (`seconds_per_project`,
    default 17400), backward targets included, with one process per target on
    every core of the runner (`run --jobs 0`). Large projects are split over
-   several jobs (`run --shard I/N`), 17 jobs in all, to stay under the Free
+   several jobs (`run --shard I/N`), 18 jobs in all, to stay under the Free
    plan's 20 concurrent jobs. A manual run can give a shorter
    `seconds_per_project`, or clear it and give `seconds_per_target` instead;
    it starts the chain only when `continuous` is ticked.

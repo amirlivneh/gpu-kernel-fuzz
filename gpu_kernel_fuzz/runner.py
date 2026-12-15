@@ -11,6 +11,7 @@ from typing import Optional
 
 from .case import Case
 from . import coverage as cov
+from . import inventory
 from .corpus import Corpus, coverage_key
 from .generate import mutate_case, sample_case
 from .oracle import Verdict, check
@@ -71,6 +72,10 @@ class TargetResult:
     unlaunched_kernels: list[str] = field(default_factory=list)
     # (cases run, corpus size, distinct features) after each fuzz case.
     history: list[tuple[int, int, int]] = field(default_factory=list)
+    # Kernel inventory (see inventory.py): top-level package directories the
+    # target launched kernels from, and the kernels that ran.
+    kernel_roots: list[str] = field(default_factory=list)
+    launched_kernels: list[str] = field(default_factory=list)
     # Integers the kernels use (block and chunk sizes) that sizes were aimed at.
     size_dictionary: list[int] = field(default_factory=list)
     # Settings coverage: how often each parameter value and each autotune
@@ -286,6 +291,8 @@ def fuzz_target(
         result.interpreter_coverage = cov.summarize(seen)
         result.unlaunched_kernels = tracer.unlaunched_kernels()
         result.size_dictionary = tracer.sizes()
+        result.kernel_roots = tracer.kernel_roots()
+        result.launched_kernels = inventory.launched_ids(tracer.launched, result.kernel_roots)
     result.corpus_added = corpus.added
     corpus.save()
     result.seconds = time.monotonic() - start

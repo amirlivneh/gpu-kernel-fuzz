@@ -17,3 +17,7 @@ bug_report:
     reproduce: Steps to Reproduce the Bug
     expected: Expected Behavior
     environment: Environment Information
+# Kernel inventory (which upstream kernels the targets run): leave out the
+# Huawei Ascend NPU backend, which never runs on a GPU or the CPU interpreter.
+kernels:
+  exclude: ["_ascend"]

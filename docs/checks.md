@@ -2,6 +2,48 @@
 
 The README lists every check. This page covers the oracles that need more than a float64 comparison with fixed tolerances.
 
+## Memory and race checks
+
+Under the CPU interpreter every `tl.load`, `tl.store` and atomic operation
+of a launch is checked (`gpu_kernel_fuzz/memcheck.py`). The values can be
+correct while the access is not, so these checks need no reference.
+
+- **`out_of_bounds`**: an unmasked or wrongly masked lane touches memory
+  outside every tensor the launch was given. The bound is the view the caller
+  passed, not its storage: a kernel that reads the padding of a strided input
+  is reported. On a GPU such a read returns a neighbour's data or faults.
+  The bad lanes are masked off so the case continues.
+- **`data_race`**: two programs of one launch store different values to the
+  same element, or one program loads an element another one stores. Atomic
+  operations are exempt. The interpreter runs programs one after another, so
+  a race never shows up in the values there.
+
+The report names the kernel, the source line, the nearest tensor argument and
+the program id. Reproducers for these findings import `gpu_kernel_fuzz` for
+the checker.
+
+## Input views and value classes
+
+`layout` stays `contiguous` or `padded`. A padded case also has a `view`:
+row padding (the default), `poison` (row padding filled with NaN, so a kernel
+that reads the gap fails loudly), `offset` (the data starts inside its
+storage), `strided` (every second column) or `transposed`. The shrinker first
+retries a failure with the default view, so one stride bug keeps one
+signature. A kernel that refuses such an input with an error about
+contiguity, or a failed assertion, is skipped and not reported.
+
+Value classes beyond `normal`, `small`, `large`, `mixed_scale` and
+`constant`: `zeros`, `tiny` (subnormal range), `peaked` (one dominant element
+per row) and `ties` (few distinct values, so maxima and sort orders tie).
+A target lists the classes that are legal for it with `values=`.
+
+## Kernel inventory
+
+The report counts the `@triton.jit` functions in the packages a project's
+targets launch from and marks the ones a case ran ("23 of 104 kernels ran").
+The never-run list is the to-do list for new targets. `project.yaml` can
+exclude paths or add roots: `kernels: {exclude: ["_ascend"], roots: [...]}`.
+
 ## Backward passes
 
 A target declared with `backward=True` gets a second target,

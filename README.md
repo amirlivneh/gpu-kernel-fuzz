@@ -13,13 +13,19 @@ against every new upstream commit.
 ## What it checks
 
 - Values against a float64 reference, with per-dtype tolerances, and the NaN/inf pattern
-- Sizes at block edges (`2^k ± 1`, primes, 1) and row-padded (non-contiguous) inputs
+- Sizes at block edges (`2^k ± 1`, primes, 1, and the block sizes each kernel is launched with)
+- Non-contiguous inputs: row-padded, offset, strided and transposed views, with NaN in the gaps
+- Out-of-bounds loads and stores, and data races between programs of one launch (CPU interpreter)
+- Value classes that hit edge paths: all zeros, subnormals, one dominant element, exact ties
 - Every kernel setting (`Params`) and every `@triton.autotune` config, not just the fastest
 - Inputs left unchanged, and two runs bitwise identical
 - Backward passes against float64 autograd (`backward=True`)
 - Compute Sanitizer replay on GPUs (`--sanitize`)
 
-Backward and quantized-kernel oracles: [docs/checks.md](docs/checks.md).
+Memory checks, backward and quantized-kernel oracles: [docs/checks.md](docs/checks.md).
+
+Each report also has a kernel inventory: how many of the upstream project's
+`@triton.jit` kernels a case ran, and which ones no target reaches yet.
 
 ## Projects
 

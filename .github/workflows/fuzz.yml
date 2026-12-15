@@ -47,17 +47,18 @@ jobs:
     strategy:
       fail-fast: false
       # Large projects are split over several jobs (shard I of N fuzzes every
-      # Nth target), so up to 17 jobs fuzz at once: the Free plan runs 20
+      # Nth target), so up to 18 jobs fuzz at once: the Free plan runs 20
       # jobs at a time, which leaves room for ci and the jobs below. Each job
       # fuzzes up to 4 targets at once, one per runner core. Shard counts
-      # follow the CPU target counts (liger 14, unsloth 21, vllm 9, sglang 8,
+      # follow the CPU target counts (liger 41, unsloth 21, vllm 9, sglang 8,
       # torchao 8, gemlite 5, fla 5, flaggems 0). A job with more targets than
       # cores runs them in rounds, each with a share of the time.
       matrix:
         include:
-          - {project: liger-kernel, shard: 0, shards: 3}
-          - {project: liger-kernel, shard: 1, shards: 3}
-          - {project: liger-kernel, shard: 2, shards: 3}
+          - {project: liger-kernel, shard: 0, shards: 4}
+          - {project: liger-kernel, shard: 1, shards: 4}
+          - {project: liger-kernel, shard: 2, shards: 4}
+          - {project: liger-kernel, shard: 3, shards: 4}
           - {project: unsloth, shard: 0, shards: 5}
           - {project: unsloth, shard: 1, shards: 5}
           - {project: unsloth, shard: 2, shards: 5}

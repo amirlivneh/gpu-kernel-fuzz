@@ -163,3 +163,45 @@ def test_mutation_reaches_every_view_and_splices(example):
         assert c.layout == "padded" or c.view is None
     assert seen_views == set(VIEWS) | {"contiguous"}
     assert spliced > 20
+
+
+def test_inventory_counts_triton_kernels_only(tmp_path):
+    from gpu_kernel_fuzz import inventory
+
+    pkg = tmp_path / "pkg"
+    (pkg / "backends" / "_ascend").mkdir(parents=True)
+    (pkg / "ops.py").write_text(
+        "import triton\nfrom triton import jit\nimport cute\n\n"
+        "@triton.jit\ndef a(x): pass\n\n"
+        "@triton.jit(do_not_specialize=['n'])\ndef b(x, n): pass\n\n"
+        "@jit\ndef c(x): pass\n\n"
+        "@cute.jit\ndef not_triton(x): pass\n\n"
+        "def plain(x): pass\n"
+    )
+    (pkg / "backends" / "_ascend" / "ops.py").write_text("import triton\n\n@triton.jit\ndef d(x): pass\n")
+    found = inventory.scan([str(pkg)], exclude=["_ascend"])
+    assert sorted(k.rsplit(":", 1)[1] for k in found) == ["a", "b", "c"]
+    assert len(inventory.scan([str(pkg)])) == 4
+
+
+def test_loud_layout_rejection_is_not_a_finding():
+    from gpu_kernel_fuzz.oracle import _rejects_layout
+
+    padded = Case(target="t", dims={"N": 4}, dtype="float32", layout="padded", seed=1, values="normal")
+    plain = Case(target="t", dims={"N": 4}, dtype="float32", layout="contiguous", seed=1, values="normal")
+    assert _rejects_layout(padded, AssertionError())
+    assert _rejects_layout(padded, RuntimeError("input must be contiguous"))
+    assert not _rejects_layout(padded, RuntimeError("index out of range"))
+    assert not _rejects_layout(plain, AssertionError())
+
+
+def test_program_ids_accept_wrapped_grid_values():
+    import numpy as np
+    import triton.language as tl
+
+    from gpu_kernel_fuzz.memcheck import _as_int
+
+    assert _as_int(3) == 3
+    assert _as_int(np.int32(4)) == 4
+    assert _as_int(tl.constexpr(5)) == 5
+    assert _as_int(object(), 1) == 1
