@@ -48,6 +48,10 @@ def load_project(path: str | Path) -> Project:
     from .tuning import install as install_tuning
 
     install_tuning()
+    # Bounds and race checks on every interpreted launch (CPU only).
+    from .memcheck import install as install_memcheck
+
+    install_memcheck()
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
     spec.loader.exec_module(module)

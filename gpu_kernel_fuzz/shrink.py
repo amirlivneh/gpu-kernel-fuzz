@@ -30,6 +30,20 @@ def shrink(
 ) -> tuple[Case, Verdict]:
     """Greedy shrinking: keep any simplification that fails with the same kind."""
     attempts = 0
+    if case.view is not None:
+        # A failure on a special view (NaN padding, strides, transposed) that
+        # also fails on plain zero-padded rows is that simpler bug, whatever
+        # kind it shows as there: report it once, under that kind.
+        # Zero padding hides a stray read when the values are zero too, so
+        # ordinary values are tried as well.
+        for plain in (replace(case, view=None), replace(case, view=None, values="normal")):
+            if plain == case:
+                continue
+            v = run(target, plain)
+            attempts += 1
+            if not v.ok and v.kind != "invalid":
+                case, verdict = plain, v
+                break
 
     def still_fails(candidate: Case) -> Verdict | None:
         nonlocal attempts
@@ -43,7 +57,8 @@ def shrink(
         improved = False
         # Simplify the environment first, then the sizes.
         for simpler in (
-            replace(best, layout="contiguous") if best.layout != "contiguous" else None,
+            replace(best, layout="contiguous", view=None) if best.layout != "contiguous" else None,
+            replace(best, view=None) if best.view is not None else None,
             replace(best, values="normal") if best.values != "normal" else None,
         ):
             if simpler is not None and attempts < max_attempts:

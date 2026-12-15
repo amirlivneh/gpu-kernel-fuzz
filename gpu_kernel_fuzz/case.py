@@ -38,6 +38,9 @@ class Case:
     # Seed that picks the config of every @triton.autotune kernel the case
     # launches (see tuning.py). None: autotune as usual.
     tune: Optional[int] = None
+    # How a "padded" input sits in memory (see VIEWS). None: each row is the
+    # start of a wider, zero-filled row (the original padded layout).
+    view: Optional[str] = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), sort_keys=True)
@@ -78,7 +81,71 @@ def _values(shape: tuple[int, ...], dist: str, gen: torch.Generator) -> torch.Te
             rows = torch.rand(shape[:-1] + (1,), generator=gen) < 0.5
             keep = keep & rows
         return vals * keep
+    if dist == "zeros":
+        return torch.zeros(shape)
+    if dist == "tiny":
+        # Squares underflow in float32; float16 and bfloat16 round to zero or subnormals.
+        return torch.randn(shape, generator=gen) * 1e-20
+    if dist == "peaked":
+        # About one element in fifty is 100 times larger: rows dominated by
+        # a few entries (saturated softmax, norms set by one element).
+        return torch.randn(shape, generator=gen) * (1.0 + 99.0 * (torch.rand(shape, generator=gen) < 0.02))
+    if dist == "ties":
+        # Small integers: many exactly equal elements (ties in max, sort and top-k).
+        return torch.randint(-2, 3, shape, generator=gen).float()
     raise ValueError(f"unknown value distribution: {dist}")
+
+
+# Ways a "padded" (not plainly contiguous) input can sit in memory. Each is a
+# view of a larger buffer with the same logical values:
+#   None          rows are the start of wider rows; the padding is zero
+#   "poison"      the same, but the padding is NaN, so reading it shows
+#   "offset"      NaN before and after each row; the view starts inside its
+#                 storage (also applies to 1-D arguments)
+#   "strided"     every other element of a buffer twice as wide (last-dim
+#                 stride 2)
+#   "transposed"  the last two dims are stored swapped (column-major)
+VIEWS = (None, "poison", "offset", "strided", "transposed")
+
+
+def view_plan(shape: tuple[int, ...], view: Optional[str], pad_rng: random.Random) -> Optional[tuple]:
+    """How to lay out one argument: (buffer shape, fill, op) or None for contiguous.
+
+    op is ("slice", start, stop, step) on the last dim, or ("transpose",).
+    """
+    if view is None:
+        # The original padded layout; its draws are kept as they were, so
+        # saved cases rebuild the same buffers.
+        if len(shape) < 2:
+            return None
+        pad = pad_rng.randint(1, 17)
+        return shape[:-1] + (shape[-1] + pad,), 0.0, ("slice", 0, shape[-1], 1)
+    pad = pad_rng.randint(1, 17)
+    lead = pad_rng.randint(1, 5)
+    if not shape:
+        return None
+    n = shape[-1]
+    if view == "poison":
+        if len(shape) < 2:
+            return None
+        return shape[:-1] + (n + pad,), float("nan"), ("slice", 0, n, 1)
+    if view == "offset":
+        return shape[:-1] + (lead + n + pad,), float("nan"), ("slice", lead, lead + n, 1)
+    if view == "strided":
+        if len(shape) < 2:
+            return None
+        return shape[:-1] + (2 * n,), float("nan"), ("slice", 0, 2 * n, 2)
+    if view == "transposed":
+        if len(shape) < 2:
+            return None
+        return shape[:-2] + (n, shape[-2]), 0.0, ("transpose",)
+    raise ValueError(f"unknown view: {view}")
+
+
+def apply_view(buf: torch.Tensor, op: tuple) -> torch.Tensor:
+    if op[0] == "transpose":
+        return buf.transpose(-1, -2)
+    return buf[..., op[1] : op[2] : op[3]]
 
 
 def build_inputs(target: Target, case: Case, device: str) -> dict[str, torch.Tensor]:
@@ -98,14 +165,16 @@ def build_inputs(target: Target, case: Case, device: str) -> dict[str, torch.Ten
             else:
                 lo, hi = 0, max(1, case.dims[arg.dims[-1]]) if arg.dims else 1
             vals = torch.randint(lo, hi, shape, generator=gen)
-        if case.layout == "padded" and len(shape) >= 2:
-            # Same logical tensor, but each row lives inside a wider buffer,
-            # so row stride != row length. Catches kernels that assume
-            # contiguity instead of reading strides.
-            pad = pad_rng.randint(1, 17)
-            buf_shape = shape[:-1] + (shape[-1] + pad,)
-            buf = torch.zeros(buf_shape, dtype=dtype, device=device)
-            view = buf[..., : shape[-1]]
+        plan = view_plan(shape, case.view, pad_rng) if case.layout == "padded" else None
+        if plan is not None:
+            # Same logical tensor inside a larger buffer, so strides and the
+            # storage offset differ from a packed tensor. Catches kernels
+            # that assume contiguity instead of reading strides.
+            buf_shape, fill, op = plan
+            if not dtype.is_floating_point:
+                fill = 0
+            buf = torch.full(buf_shape, fill, dtype=dtype, device=device)
+            view = apply_view(buf, op)
             view.copy_(vals.to(dtype))
             tensors[arg.name] = view
         else:

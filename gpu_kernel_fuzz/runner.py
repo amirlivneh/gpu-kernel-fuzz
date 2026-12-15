@@ -14,6 +14,7 @@ from . import coverage as cov
 from .corpus import Corpus, coverage_key
 from .generate import mutate_case, sample_case
 from .oracle import Verdict, check
+from .schedule import Scheduler
 from .shrink import shrink
 from .spec import Params, Target
 
@@ -70,6 +71,8 @@ class TargetResult:
     unlaunched_kernels: list[str] = field(default_factory=list)
     # (cases run, corpus size, distinct features) after each fuzz case.
     history: list[tuple[int, int, int]] = field(default_factory=list)
+    # Integers the kernels use (block and chunk sizes) that sizes were aimed at.
+    size_dictionary: list[int] = field(default_factory=list)
     # Settings coverage: how often each parameter value and each autotune
     # config ran (see settings_coverage()).
     param_counts: dict = field(default_factory=dict)
@@ -105,7 +108,19 @@ class TargetResult:
 
 def _settings_features(case: Case, verdict: Verdict, result: TargetResult) -> set:
     """Interpreter features plus the case's dtype, layout, settings and autotune configs."""
-    features = set(verdict.features) | {("input", "dtype", case.dtype), ("input", "layout", case.layout)}
+    # dtype, layout, view and value class change numerics without changing
+    # the code path under the interpreter, so they are features too, alone
+    # and paired with the dtype (a float16 run of the "tiny" values is not
+    # covered by a float32 one).
+    view = case.view if case.layout == "padded" else "contiguous"
+    features = set(verdict.features) | {
+        ("input", "dtype", case.dtype),
+        ("input", "layout", case.layout),
+        ("input", "view", view),
+        ("input", "values", case.values),
+        ("input", "dtype+view", case.dtype, view),
+        ("input", "dtype+values", case.dtype, case.values),
+    }
     for name, value in case.params.items():
         if name in result.declared_params:
             features.add(("param", name, repr(value)))
@@ -148,6 +163,8 @@ def fuzz_target(
         code = getattr(target.kernel, "__code__", None)
         tracer = cov.CoverageTracer(roots=(os.path.dirname(code.co_filename),) if code else ())
     seen: set = set()
+    scheduler = Scheduler()
+    sizes: list[int] = []
     by_signature: dict[tuple, Finding] = {}
     by_kind_dtype: Counter = Counter()
     run = lambda t, c: check(t, c, device)  # noqa: E731
@@ -190,10 +207,15 @@ def fuzz_target(
         if case.target != target.name:
             continue
         result.corpus_replayed += 1
+        began = time.monotonic()
         verdict = check(target, case, device, tracer)
         result.note_settings(case, verdict.configs)
         seen.update(verdict.features)
-        corpus.features.update(_settings_features(case, verdict, result))
+        features = _settings_features(case, verdict, result)
+        corpus.features.update(features)
+        scheduler.observe(features)
+        if verdict.ok and reason == "coverage":
+            scheduler.add(case, features, time.monotonic() - began)
         if verdict.ok or verdict.kind == "invalid":
             continue
         if record_failure(case, verdict, regression=(reason == "coverage")):
@@ -204,18 +226,28 @@ def fuzz_target(
     while result.cases < iterations and len(result.findings) < max_findings:
         if seconds is not None and time.monotonic() - start > seconds:
             break
-        parents = [c for c, r in corpus.cases() if r == "coverage" and c.target == target.name] if feedback == "interpreter" else []
-        if parents and rng.random() < mutate_fraction:
-            case = mutate_case(target, rng.choice(parents), rng)
+        if tracer is not None and result.cases % 32 == 0:
+            sizes = tracer.sizes()
+        if feedback == "interpreter" and len(scheduler) and rng.random() < mutate_fraction:
+            parent = scheduler.pick(rng)
+            other = scheduler.pick(rng) if len(scheduler) > 1 else None
+            case = mutate_case(target, parent, rng, sizes, other if other is not parent else None)
             result.coverage["mutated"] += 1
         else:
-            case = sample_case(target, rng)
+            case = sample_case(target, rng, sizes)
         result.cases += 1
         result.coverage[f"dtype={case.dtype}"] += 1
         result.coverage[f"layout={case.layout}"] += 1
+        if case.layout == "padded":
+            result.coverage[f"view={case.view or 'padded'}"] += 1
+        result.coverage[f"values={case.values}"] += 1
+        began = time.monotonic()
         verdict = check(target, case, device, tracer)
+        cost = time.monotonic() - began
         result.note_settings(case, verdict.configs)
         seen.update(verdict.features)
+        if verdict.kind != "invalid":
+            scheduler.observe(_settings_features(case, verdict, result))
         result.history.append((result.cases, len(corpus.entries), len(seen)))
         if verdict.kind == "invalid":
             result.invalid += 1
@@ -228,6 +260,8 @@ def fuzz_target(
                 # config gets a corpus case to mutate from.
                 features = _settings_features(case, verdict, result)
                 kept = corpus.consider_features(case, features)
+                if kept:
+                    scheduler.add(case, features, cost)
             else:
                 # Also keep the first case to run each setting value or
                 # autotune config, so corpus replay covers them all.
@@ -251,6 +285,7 @@ def fuzz_target(
     if tracer is not None:
         result.interpreter_coverage = cov.summarize(seen)
         result.unlaunched_kernels = tracer.unlaunched_kernels()
+        result.size_dictionary = tracer.sizes()
     result.corpus_added = corpus.added
     corpus.save()
     result.seconds = time.monotonic() - start

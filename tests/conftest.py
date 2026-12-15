@@ -10,3 +10,6 @@ install()
 from gpu_kernel_fuzz.tuning import install as install_tuning  # noqa: E402
 
 install_tuning()
+from gpu_kernel_fuzz.memcheck import install as install_memcheck  # noqa: E402
+
+install_memcheck()

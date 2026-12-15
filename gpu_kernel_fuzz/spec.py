@@ -27,7 +27,7 @@ DEFAULT_GRAD_TOLERANCES: dict[torch.dtype, tuple[float, float]] = {
 }
 
 # Value distributions the generator knows how to produce.
-VALUE_DISTRIBUTIONS = ("normal", "small", "large", "mixed_scale", "constant")
+VALUE_DISTRIBUTIONS = ("normal", "small", "large", "mixed_scale", "constant", "zeros", "tiny", "peaked", "ties")
 # Extra distributions a target or argument can opt into: "positive" (scales,
 # variances), "unit" (uniform in [-1, 1], e.g. RoPE cos/sin tables) and "sparse" (half the rows all zero, half the other elements
 # zero), which gives quantization kernels all-zero blocks, as padding tokens

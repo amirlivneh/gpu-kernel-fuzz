@@ -15,6 +15,18 @@ for ordinary code. A case yields a set of hashable "features":
   Under the interpreter a mask is an array operation rather than a branch,
   so line coverage alone cannot tell a full tile from a ragged tail tile,
   which is where masking bugs live.
+- ("select", file, line, pattern): the same three patterns for the condition
+  of each tl.where, the kernel's data-dependent branch (clamps, ignored
+  labels, causal masks).
+
+The tracer also collects the size dictionary: integers the kernels use as
+block, chunk or fused-size limits, taken from the literals of the traced
+files and from the constexpr arguments of each launch. The generator aims
+dimension sizes at and around them (generate.sample_dim).
+
+Tracing uses sys.monitoring where Python has it (3.12+): line events are
+switched on only for project code, so the interpreter's own machinery runs
+at full speed. Older Pythons fall back to sys.settrace.
 
 Only project code is traced: files under Triton, torch, numpy, the Python
 standard library and this package are skipped. GPU runs get no features;
@@ -23,6 +35,7 @@ the fuzzer then falls back to input-class keys (see corpus.py).
 
 from __future__ import annotations
 
+import ast
 import os
 import sys
 import sysconfig
@@ -89,6 +102,29 @@ def _top_package_dir(filename: str) -> str:
     return d + os.sep
 
 
+_MON_TOOL: Optional[int] = None
+_mon_checked = False
+
+
+def _monitoring_tool() -> Optional[int]:
+    """Claim a sys.monitoring tool id once per process (None: use sys.settrace)."""
+    global _MON_TOOL, _mon_checked
+    if _mon_checked:
+        return _MON_TOOL
+    _mon_checked = True
+    mon = getattr(sys, "monitoring", None)
+    if mon is None or os.environ.get("GKF_SETTRACE") == "1":
+        return None
+    for tool in (3, 4, mon.COVERAGE_ID):
+        try:
+            mon.use_tool_id(tool, "gpu-kernel-fuzz")
+        except ValueError:
+            continue
+        _MON_TOOL = tool
+        break
+    return _MON_TOOL
+
+
 class CoverageTracer:
     """Collects interpreter coverage features for one case at a time."""
 
@@ -108,6 +144,28 @@ class CoverageTracer:
         # Kernel functions seen running, by (file, name), for the report.
         self.launched: set[tuple[str, str]] = set()
         self.files: set[str] = set()
+        # Integer constexpr arguments of the launches seen (memcheck fills it).
+        self.constants: set[int] = set()
+        self._parsed: set[str] = set()
+        self._source_ints: set[int] = set()
+        # sys.monitoring state: code objects with line events on, and one
+        # [previous line, arc counts] entry per running frame of each.
+        self._mon_codes: set = set()
+        self._stacks: dict = {}
+
+    def sizes(self) -> list[int]:
+        """The size dictionary: launch constants plus integer literals of the kernel files."""
+        for filename in {f for f, _ in self.launched} - self._parsed:
+            self._parsed.add(filename)
+            try:
+                with open(filename, encoding="utf-8", errors="replace") as fh:
+                    tree = ast.parse(fh.read())
+            except (OSError, SyntaxError):
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and type(node.value) is int and 4 <= node.value <= (1 << 20):
+                    self._source_ints.add(node.value)
+        return sorted(self._source_ints | {c for c in self.constants if 4 <= c <= (1 << 20)})
 
     # -- scope ---------------------------------------------------------------
     def _in_scope(self, filename: str) -> bool:
@@ -140,19 +198,33 @@ class CoverageTracer:
         return code in self._kernel_codes
 
     # -- tracing -------------------------------------------------------------
+    def _enter(self, code) -> str:
+        """Note a traced function starting; returns "kernel" or "host"."""
+        where = "kernel" if self._is_kernel(code) else "host"
+        if where == "kernel":
+            key = (code.co_filename, code.co_name)
+            if key not in self.launched:
+                self.launched.add(key)
+                self.host_roots.add(_top_package_dir(code.co_filename))
+        return where
+
+    def _flush(self, code, where: str, counts: dict) -> None:
+        filename = code.co_filename
+        if where == "host" and not os.path.realpath(filename).startswith(tuple(self.host_roots)):
+            return
+        self.files.add(filename)
+        features = self._features
+        if features is not None:
+            for arc, n in counts.items():
+                features.add(("arc", where, filename, arc, hit_bucket(n)))
+
     def _global_trace(self, frame, event, arg):
         if event != "call":
             return None
         code = frame.f_code
         if code.co_name == "<module>" or not self._in_scope(code.co_filename):
             return None
-        features = self._features
-        where = "kernel" if self._is_kernel(code) else "host"
-        filename = code.co_filename
-        if where == "kernel":
-            if (filename, code.co_name) not in self.launched:
-                self.launched.add((filename, code.co_name))
-                self.host_roots.add(_top_package_dir(filename))
+        where = self._enter(code)
         counts: dict[tuple[int, int], int] = {}
         prev = [-code.co_firstlineno]  # negative: "entered the function"
 
@@ -162,15 +234,44 @@ class CoverageTracer:
                 counts[arc] = counts.get(arc, 0) + 1
                 prev[0] = frame.f_lineno
             elif event == "return":
-                if where == "host" and not os.path.realpath(filename).startswith(tuple(self.host_roots)):
-                    return local
-                self.files.add(filename)
-                if features is not None:
-                    for arc, n in counts.items():
-                        features.add(("arc", where, filename, arc, hit_bucket(n)))
+                self._flush(code, where, counts)
+                counts.clear()
             return local
 
         return local
+
+    # sys.monitoring callbacks (Python 3.12+).
+    def _mon_start(self, code, offset):
+        stack = self._stacks.get(code)
+        if stack is None:
+            if code.co_name == "<module>" or not self._in_scope(code.co_filename):
+                return sys.monitoring.DISABLE
+            mon = sys.monitoring
+            events = mon.events
+            mon.set_local_events(
+                _MON_TOOL, code, events.LINE | events.PY_RETURN | events.PY_YIELD | events.PY_RESUME
+            )
+            self._mon_codes.add(code)
+            stack = self._stacks[code] = []
+        stack.append([-code.co_firstlineno, {}, self._enter(code)])
+        return None
+
+    def _mon_line(self, code, line):
+        stack = self._stacks.get(code)
+        if stack:
+            top = stack[-1]
+            arc = (top[0], line)
+            counts = top[1]
+            counts[arc] = counts.get(arc, 0) + 1
+            top[0] = line
+        return None
+
+    def _mon_exit(self, code, offset, value):
+        stack = self._stacks.get(code)
+        if stack:
+            _, counts, where = stack.pop()
+            self._flush(code, where, counts)
+        return None
 
     def _record_mask(self, op: str, mask) -> None:
         features = self._features
@@ -182,7 +283,10 @@ class CoverageTracer:
         while frame is not None and not self._is_kernel(frame.f_code):
             frame = frame.f_back
         site = (frame.f_code.co_filename, frame.f_lineno) if frame is not None else ("?", 0)
-        features.add(("mask", op, site[0], site[1], pattern))
+        if op == "select":
+            features.add(("select", site[0], site[1], pattern))
+        else:
+            features.add(("mask", op, site[0], site[1], pattern))
 
     @contextmanager
     def collect(self) -> Iterator[set]:
@@ -193,6 +297,36 @@ class CoverageTracer:
             return
         self._features = features
         restore = self._patch_builder()
+        if _monitoring_tool() is not None:
+            mon = sys.monitoring
+            events = mon.events
+            self._stacks = {}
+            for event, callback in (
+                (events.PY_START, self._mon_start),
+                (events.PY_RESUME, self._mon_start),
+                (events.LINE, self._mon_line),
+                (events.PY_RETURN, self._mon_exit),
+                (events.PY_UNWIND, self._mon_exit),
+                (events.PY_YIELD, self._mon_exit),
+            ):
+                mon.register_callback(_MON_TOOL, event, callback)
+            mon.set_events(_MON_TOOL, events.PY_START | events.PY_UNWIND)
+            try:
+                yield features
+            finally:
+                mon.set_events(_MON_TOOL, 0)
+                for code in self._mon_codes:
+                    mon.set_local_events(_MON_TOOL, code, 0)
+                # Frames still running (the caller of collect) never return
+                # inside the block: count what they ran so far.
+                for code, stack in self._stacks.items():
+                    for _, counts, where in stack:
+                        self._flush(code, where, counts)
+                self._mon_codes = set()
+                self._stacks = {}
+                restore()
+                self._features = None
+            return
         previous = sys.gettrace()
         sys.settrace(self._global_trace)
         try:
@@ -209,7 +343,12 @@ class CoverageTracer:
             return lambda: None
         orig_load = InterpreterBuilder.create_masked_load
         orig_store = InterpreterBuilder.create_masked_store
+        orig_select = InterpreterBuilder.create_select
         tracer = self
+
+        def create_select(builder, cond, lhs, rhs):
+            tracer._record_mask("select", cond.data)
+            return orig_select(builder, cond, lhs, rhs)
 
         def create_masked_load(builder, ptrs, mask, *args, **kwargs):
             tracer._record_mask("load", mask.data)
@@ -221,10 +360,12 @@ class CoverageTracer:
 
         InterpreterBuilder.create_masked_load = create_masked_load
         InterpreterBuilder.create_masked_store = create_masked_store
+        InterpreterBuilder.create_select = create_select
 
         def restore():
             InterpreterBuilder.create_masked_load = orig_load
             InterpreterBuilder.create_masked_store = orig_store
+            InterpreterBuilder.create_select = orig_select
 
         return restore
 
@@ -260,4 +401,5 @@ def summarize(features: set) -> dict[str, int]:
         "kernel_arcs": len({f[2:4] for f in features if f[0] == "arc" and f[1] == "kernel"}),
         "host_lines": len(host_lines),
         "mask_patterns": sum(1 for f in features if f[0] == "mask"),
+        "select_patterns": sum(1 for f in features if f[0] == "select"),
     }

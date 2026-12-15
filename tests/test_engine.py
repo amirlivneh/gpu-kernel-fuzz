@@ -1,0 +1,165 @@
+"""Memory and race checks, input views, the size dictionary and scheduling."""
+
+import random
+from pathlib import Path
+
+import pytest
+import torch
+
+from gpu_kernel_fuzz import coverage as cov
+from gpu_kernel_fuzz import repro
+from gpu_kernel_fuzz.case import VIEWS, Case, build_inputs
+from gpu_kernel_fuzz.generate import mutate_case, sample_case, sample_dim
+from gpu_kernel_fuzz.oracle import check
+from gpu_kernel_fuzz.project import load_project
+from gpu_kernel_fuzz.runner import fuzz_target
+from gpu_kernel_fuzz.schedule import Scheduler
+from gpu_kernel_fuzz.spec import Dim
+
+ROOT = Path(__file__).resolve().parents[1]
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+interpreter_only = pytest.mark.skipif(DEVICE != "cpu", reason="checks run under the CPU interpreter")
+
+
+@pytest.fixture(scope="module")
+def example():
+    project = load_project(ROOT / "projects" / "example-softmax")
+    return {t.name: t for t in project.targets}
+
+
+@interpreter_only
+def test_unmasked_load_is_reported_although_the_output_is_correct(example):
+    result = fuzz_target(example["softmax_oob_bug"], DEVICE, iterations=40, seed=1, log=lambda *_: None)
+    assert [f.kind for f in result.findings] == ["out_of_bounds"]
+    f = result.findings[0]
+    assert "past the end of 'in_ptr'" in f.detail
+    n = f.case.dims["N"]
+    assert n & (n - 1) != 0, "a power-of-two row fills the block, so nothing is read past it"
+
+
+@interpreter_only
+def test_shared_scratch_element_is_a_data_race(example):
+    result = fuzz_target(example["softmax_race_bug"], DEVICE, iterations=40, seed=1, log=lambda *_: None)
+    assert [f.kind for f in result.findings] == ["data_race"]
+    assert result.findings[0].case.dims["M"] == 2, "one program cannot race"
+    assert "scratch_ptr" in result.findings[0].detail
+
+
+@interpreter_only
+def test_correct_kernels_have_no_memory_findings(example):
+    for seed in range(3):
+        case = Case("softmax", {"M": 5, "N": 37}, "float32", "normal", "padded", seed=seed, view="offset")
+        assert check(example["softmax"], case, DEVICE).ok
+        assert check(example["softmax-backward"], case, DEVICE).ok
+
+
+@interpreter_only
+@pytest.mark.parametrize("name,kind", [("softmax_oob_bug", "out_of_bounds"), ("softmax_race_bug", "data_race")])
+def test_memory_reproducer_reports_the_violation(example, name, kind):
+    case = Case(name, {"M": 2, "N": 3}, "float32", "normal", "contiguous", seed=3)
+    assert check(example[name], case, DEVICE).kind == kind
+    res = repro.run_script(repro.make_script(example[name], case, kind), kind)
+    assert res.reproduced, res.output
+    assert kind in res.output
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_views_hold_the_same_values_in_different_memory(example, view):
+    target = example["softmax"]
+    plain = build_inputs(target, Case("softmax", {"M": 3, "N": 5}, "float32", "normal", "contiguous", seed=7), "cpu")["x"]
+    case = Case("softmax", {"M": 3, "N": 5}, "float32", "normal", "padded", seed=7, view=view)
+    a = build_inputs(target, case, "cpu")["x"]
+    assert torch.equal(a, plain) and not a.is_contiguous()
+    assert a.stride() == build_inputs(target, case, "cpu")["x"].stride()
+    expected = {"offset": lambda t: t.storage_offset() > 0, "strided": lambda t: t.stride(-1) == 2,
+                "transposed": lambda t: t.stride() == (1, 3)}.get(view)
+    assert expected is None or expected(a)
+    assert check(target, case, DEVICE).ok
+
+
+def test_view_reproducer_rebuilds_the_same_tensor(example):
+    target = example["softmax_stride_bug"]
+    for view in VIEWS:
+        case = Case(target.name, {"M": 3, "N": 40}, "float16", "peaked", "padded", seed=11, view=view)
+        script = repro.make_script(target, case, "numeric").script
+        body = script[script.index("def make_inputs():") :].split("\n\n\n")[0]
+        scope = {"torch": torch, "device": "cpu"}
+        exec(body, scope)  # noqa: S102 - our own generated code
+        (x,) = scope["make_inputs"]()
+        want = build_inputs(target, case, "cpu")["x"]
+        assert torch.equal(x, want) and x.stride() == want.stride() and x.storage_offset() == want.storage_offset()
+
+
+def test_new_value_classes():
+    from gpu_kernel_fuzz.case import _values
+
+    gen = torch.Generator().manual_seed(0)
+    assert not _values((4, 8), "zeros", gen).any()
+    assert _values((4, 8), "tiny", gen).abs().max() < 1e-18
+    ties = _values((64,), "ties", gen)
+    assert ties.unique().numel() <= 5 and torch.equal(ties, ties.round())
+    peaked = _values((4000,), "peaked", gen).abs()
+    assert peaked.max() > 20 * peaked.median()
+
+
+def test_sizes_are_aimed_at_kernel_constants():
+    rng = random.Random(0)
+    dim = Dim(min=1, max=100000)
+    draws = [sample_dim(dim, rng, sizes=(48000,)) for _ in range(400)]
+    near = [d for d in draws if abs(d - 48000) <= 1 or abs(d - 96000) <= 1]
+    assert len(near) > 20
+    assert not [d for d in (sample_dim(dim, rng) for _ in range(400)) if abs(d - 48000) <= 1]
+
+
+@interpreter_only
+def test_tracer_collects_launch_constants_and_select_patterns(example):
+    target = example["softmax_oob_bug"]
+    tracer = cov.CoverageTracer()
+    case = Case(target.name, {"M": 2, "N": 64}, "float32", "normal", "contiguous", seed=1)
+    verdict = check(target, case, DEVICE, tracer)
+    assert 64 in tracer.sizes(), "BLOCK is a constexpr launch argument"
+    assert any(f[0] == "select" and f[-1] == "full" for f in verdict.features)
+    ragged = check(target, Case(target.name, {"M": 2, "N": 63}, "float32", "normal", "contiguous", seed=1), DEVICE, tracer)
+    assert any(f[0] == "select" and f[-1] == "partial" for f in ragged.features)
+
+
+@interpreter_only
+def test_both_tracing_backends_see_the_same_coverage(example, monkeypatch):
+    target = example["softmax"]
+    case = Case("softmax", {"M": 3, "N": 33}, "float32", "normal", "contiguous", seed=5)
+    fast = check(target, case, DEVICE, cov.CoverageTracer()).features
+    monkeypatch.setattr(cov, "_monitoring_tool", lambda: None)
+    slow = check(target, case, DEVICE, cov.CoverageTracer()).features
+    assert fast == slow and any(f[0] == "arc" and f[1] == "kernel" for f in fast)
+
+
+def test_scheduler_prefers_rare_features_and_cheap_cases():
+    def case(n):
+        return Case("t", {"N": n}, "float32", "normal", "contiguous", seed=n)
+
+    s = Scheduler()
+    for _ in range(200):
+        s.observe({"common"})
+    s.observe({"common", "rare"})
+    s.add(case(1), {"common"}, 0.01)
+    s.add(case(2), {"common", "rare"}, 0.01)
+    s.add(case(3), {"common", "rare"}, 1.0)
+    rng = random.Random(0)
+    picks = [s.pick(rng).dims["N"] for _ in range(600)]
+    assert picks.count(2) > 5 * picks.count(1)
+    assert picks.count(2) > 3 * picks.count(3)
+
+
+def test_mutation_reaches_every_view_and_splices(example):
+    target = example["softmax"]
+    rng = random.Random(0)
+    base = sample_case(target, rng)
+    other = Case("softmax", {"M": 41, "N": 777}, "float16", "ties", "padded", seed=1, view="strided")
+    seen_views, spliced = set(), 0
+    for _ in range(600):
+        c = mutate_case(target, base, rng, (), other)
+        seen_views.add(c.view if c.layout == "padded" else "contiguous")
+        spliced += c.dims == other.dims
+        assert c.layout == "padded" or c.view is None
+    assert seen_views == set(VIEWS) | {"contiguous"}
+    assert spliced > 20

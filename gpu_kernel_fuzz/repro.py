@@ -30,7 +30,7 @@ from typing import Optional
 
 import torch
 
-from .case import Case, build_inputs, dtype_name
+from .case import Case, build_inputs, dtype_name, view_plan
 from .oracle import _GRAD_SEED_OFFSET
 from .spec import Target
 
@@ -50,7 +50,47 @@ _DIST_EXPR = {
     "mixed_scale": "torch.randn(shape, generator=gen) * torch.pow(10.0, torch.randint(-3, 3, shape, generator=gen).float())",
     "constant": "torch.full(shape, float(torch.randn((), generator=gen)))",
     "positive": "torch.rand(shape, generator=gen) + 0.1",
+    "unit": "torch.rand(shape, generator=gen) * 2.0 - 1.0",
+    "sparse": (
+        "(lambda v, keep: v * (keep & (torch.rand(shape[:-1] + (1,), generator=gen) < 0.5) if len(shape) >= 2 else keep))"
+        "(torch.randn(shape, generator=gen), torch.rand(shape, generator=gen) < 0.5)"
+    ),
+    "zeros": "torch.zeros(shape)",
+    "tiny": "torch.randn(shape, generator=gen) * 1e-20",
+    "peaked": "torch.randn(shape, generator=gen) * (1.0 + 99.0 * (torch.rand(shape, generator=gen) < 0.02))",
+    "ties": "torch.randint(-2, 3, shape, generator=gen).float()",
 }
+
+_VIEW_NOTE = {
+    None: "a slice of a wider buffer (row stride {stride})",
+    "poison": "a slice of a wider buffer whose padding is NaN",
+    "offset": "a slice that starts inside a wider buffer whose padding is NaN",
+    "strided": "every other element of a buffer twice as wide",
+    "transposed": "a transposed view (the last two dims are stored swapped)",
+}
+
+
+MEMORY_KINDS = ("out_of_bounds", "data_race")
+
+# Reproducers for memory and race findings run the call under the checker
+# that found them; nothing on a GPU reports these without Compute Sanitizer.
+_MEMCHECK_HEAD = [
+    "# Bounds and race checks for Triton's CPU interpreter, from gpu-kernel-fuzz",
+    "# (https://github.com/amirlivneh/gpu-kernel-fuzz). Run with TRITON_INTERPRET=1.",
+    "from gpu_kernel_fuzz import memcheck",
+    "",
+    "memcheck.install()",
+]
+_MEMCHECK_TAIL = [
+    "for v in violations:",
+    '    print(f"{v.kind}: {v.detail}")',
+    'assert not violations, "the kernel touches memory it should not"',
+]
+
+
+def _indent(lines: list[str]) -> list[str]:
+    return ["    " + line if line else line for line in lines]
+
 
 
 @dataclass
@@ -163,17 +203,33 @@ def _inputs_code(target: Target, case: Case) -> list[str]:
                 if " * " in expr or " + " in expr:
                     expr = f"({expr})"
             else:
-                hi = max(1, case.dims[arg.dims[-1]]) if arg.dims else 1
-                expr = f"torch.randint(0, {hi}, {shape!r}, generator=gen)"
+                if arg.int_range is not None:
+                    lo, hi = arg.int_range
+                else:
+                    lo, hi = 0, max(1, case.dims[arg.dims[-1]]) if arg.dims else 1
+                expr = f"torch.randint({lo}, {hi}, {shape!r}, generator=gen)"
         else:
             expr = f"torch.tensor({_literal(tensors[arg.name])})"
         tdtype = f"torch.{dtype_name(dtype)}"
-        if case.layout == "padded" and len(shape) >= 2:
-            pad = pad_rng.randint(1, 17)
-            buf = shape[:-1] + (shape[-1] + pad,)
+        plan = view_plan(shape, case.view, pad_rng) if case.layout == "padded" else None
+        if plan is not None:
+            buf, fill, op = plan
+            note = _VIEW_NOTE[case.view].format(stride=buf[-1])
+            if op[0] == "transpose":
+                index = ".transpose(-1, -2)"
+            elif op[3] != 1:
+                index = f"[..., ::{op[3]}]"
+            elif op[1]:
+                index = f"[..., {op[1]}:{op[2]}]"
+            else:
+                index = f"[..., :{op[2]}]"
+            if fill != fill and dtype.is_floating_point:
+                alloc = f"torch.full({buf!r}, float('nan'), dtype={tdtype}, device=device)"
+            else:
+                alloc = f"torch.zeros({buf!r}, dtype={tdtype}, device=device)"
             lines += [
-                f"# {arg.name} has shape {shape} but is not contiguous: a slice of a wider {buf} buffer (row stride {buf[-1]})",
-                f"{arg.name} = torch.zeros({buf!r}, dtype={tdtype}, device=device)[..., :{shape[-1]}]",
+                f"# {arg.name} has shape {shape} but is not contiguous: {note}",
+                f"{arg.name} = {alloc}{index}",
                 f"{arg.name}.copy_({expr})",
             ]
         else:
@@ -222,6 +278,14 @@ def _forward_code(target: Target, kind: str, case: Case, kfn: str, rfn: str, api
             'assert torch.equal(first, second), "two calls on identical inputs differ"'
             if not _ref_shape(target, case)[0]
             else 'assert all(torch.equal(a, b) for a, b in zip(first, second)), "two calls on identical inputs differ"',
+        ]
+    if kind in MEMORY_KINDS:
+        return [
+            *_MEMCHECK_HEAD,
+            f"{unpack} = make_inputs()",
+            "with memcheck.watch() as violations:",
+            f"    out = {_call(kfn, names, p)}",
+            *_MEMCHECK_TAIL,
         ]
     if kind == "exception" or kind.startswith("sanitizer"):
         return [
@@ -316,6 +380,14 @@ def _backward_code(target: Target, kind: str, case: Case, kfn: str, rfn: str, ap
             f"differ = [n for n, a, b in zip({grads!r}, first, second) if not torch.equal(a, b)]",
             'print("gradients that differ between two identical runs:", differ)',
             "assert not differ",
+        ]
+    if kind in MEMORY_KINDS:
+        return [
+            *_MEMCHECK_HEAD,
+            "with memcheck.watch() as violations:",
+            *_indent(lines),
+            "    torch.autograd.backward(outs, grad_out)",
+            *_MEMCHECK_TAIL,
         ]
     if kind == "exception" or kind.startswith("sanitizer"):
         return lines + ["torch.autograd.backward(outs, grad_out)", 'print("no error")']
@@ -454,7 +526,7 @@ def collect_stats(g: dict, kind: str, atol: float, rtol: float) -> Optional[dict
         return {"changed": g.get("changed")}
     if kind == "nondeterministic":
         return {"differ": g.get("differ")}
-    if kind in ("exception", "grad_output_mutated") or kind.startswith("sanitizer"):
+    if kind in ("exception", "grad_output_mutated") + MEMORY_KINDS or kind.startswith("sanitizer"):
         return {"kind": kind}
     if "checks" in g:  # backward
         rows = [(f"grad of {n}", got, want, pt, max([1.0, want.abs().max().item()] + [x.abs().max().item() for x in g["grad_out"]]))

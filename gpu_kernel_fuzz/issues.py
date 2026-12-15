@@ -176,6 +176,12 @@ def priority(kind: str, layout: str, possibly_not_a_bug: bool = False, regressio
         level, reason = "medium", "silently wrong results, but only with non-contiguous input"
     elif kind.startswith("sanitizer:"):
         level, reason = "high", "compute-sanitizer reports memory or race errors"
+    elif kind == "out_of_bounds" and layout != "padded":
+        level, reason = "high", "reads or writes memory outside its tensors on ordinary contiguous input"
+    elif kind == "out_of_bounds":
+        level, reason = "medium", "reads or writes memory outside its tensors, but only with non-contiguous input"
+    elif kind == "data_race":
+        level, reason = "high", "programs of one launch race on the same memory, so GPU results depend on timing"
     elif kind in _STATE_CORRUPTION:
         level, reason = "medium", {
             "input_mutated": "overwrites caller tensors in place",
@@ -247,6 +253,10 @@ def title(project: str, finding: dict) -> str:
         text = f"{api} returns an output of the wrong shape{layout}"
     elif kind.startswith("sanitizer:"):
         text = f"compute-sanitizer {kind.split(':', 1)[1]} reports errors in {api}"
+    elif kind == "out_of_bounds":
+        text = f"{api} " + ("backward " if bwd else "") + f"accesses memory outside its tensors{layout}"
+    elif kind == "data_race":
+        text = f"{api} " + ("backward " if bwd else "") + f"has a data race between programs of one kernel launch{layout}"
     else:
         text = f"{api}: {kind}{layout}"
     return f"[{project}] {text}"
@@ -316,6 +326,19 @@ def _summary(report: dict, finding: dict) -> list[str]:
                    "while the PyTorch reference accepts the same input. The traceback is in the output below.")
     elif kind == "shape":
         out.append(f"{call} on a {inp} input returns an output of the wrong shape.")
+    elif kind in ("out_of_bounds", "data_race"):
+        first = next((l.strip() for l in (finding.get("detail") or "").splitlines() if l.strip()), "")
+        if kind == "out_of_bounds":
+            out.append(f"{call} on a {inp} input makes a Triton kernel read or write memory outside every tensor "
+                       "it was given. On a GPU this is an illegal access: it returns whatever is next to the buffer, "
+                       "or corrupts it, without an error.")
+        else:
+            out.append(f"{call} on a {inp} input launches a Triton kernel whose programs (grid cells) race on the "
+                       "same memory. Programs of one launch run concurrently on a GPU, so the result depends on timing.")
+        if first:
+            out.append(f"The checker reports: {first}")
+        out.append("This was found under Triton's CPU interpreter (`TRITON_INTERPRET=1`), where every load and store "
+                   "address is checked; the kernel code is the same code that runs on a GPU.")
     elif kind.startswith("sanitizer:"):
         out.append(f"NVIDIA compute-sanitizer ({kind.split(':', 1)[1]}) reports errors when {api} runs on a {inp} input.")
     dtypes = [d for d in finding.get("dtypes") or [] if d != dt]
@@ -340,6 +363,10 @@ def _expected(finding: dict) -> str:
         return "Two calls on identical inputs should return identical results."
     if kind == "exception":
         return "The call should succeed (the PyTorch reference handles this input), or reject it with a clear error."
+    if kind == "out_of_bounds":
+        return "Every load and store should stay inside the tensors passed to the kernel (masked where a block is larger than the data)."
+    if kind == "data_race":
+        return "Programs of one launch should write disjoint memory, or use atomic operations where they share it."
     return "No errors."
 
 

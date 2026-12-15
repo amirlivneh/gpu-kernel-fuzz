@@ -570,6 +570,58 @@ def _patch_float_downcast() -> None:
     interpreter._convert_float = convert
 
 
+def _patch_nested_calls() -> None:
+    """Patch triton.language once per launch, not once per helper call.
+
+    The interpreter swaps every ``tl`` builtin for an interpreted one when a
+    launch starts, and again each time a kernel calls another @triton.jit
+    function, wrapping the previous wrappers one level deeper every time and
+    scanning the whole module on each call. A kernel with one helper spent
+    about half its run time there. The swap is on the shared ``tl`` module,
+    so inside a launch a helper call finds it already done.
+    """
+    import inspect
+
+    import triton.language as tl
+    from triton.runtime import interpreter
+
+    original = interpreter._patch_lang
+    state: dict = {"langs": None}
+    lang_cache: dict = {}
+
+    class _Done:
+        def restore(self) -> None:
+            pass
+
+    def langs_of(fn) -> frozenset:
+        g = fn.__globals__
+        found = lang_cache.get(id(g))
+        if found is None:
+            found = frozenset(id(v) for v in g.values() if inspect.ismodule(v) and (v is tl or v is tl.core))
+            lang_cache[id(g)] = found
+        return found
+
+    def patch_lang(fn):
+        langs = langs_of(fn)
+        if state["langs"] is not None:
+            if langs and langs <= state["langs"]:
+                return _Done()
+            state["langs"] = state["langs"] | langs
+            return original(fn)
+        scope = original(fn)
+        state["langs"] = langs
+        restore = scope.restore
+
+        def restore_and_end():
+            state["langs"] = None
+            restore()
+
+        scope.restore = restore_and_end
+        return scope
+
+    interpreter._patch_lang = patch_lang
+
+
 def install() -> bool:
     """Patch the interpreter if TRITON_INTERPRET=1. Returns whether it is active."""
     global _installed
@@ -584,5 +636,6 @@ def install() -> bool:
         _patch_range()
         _patch_driver()
         _patch_autotune()
+        _patch_nested_calls()
         _installed = True
     return True

@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 import torch
 
-from . import tuning
+from . import memcheck, tuning
 from .case import Case, _values, build_inputs
 from .spec import DEFAULT_GRAD_TOLERANCES, DEFAULT_TOLERANCES, Target
 
@@ -19,7 +19,9 @@ _LAYOUT_REJECTION = re.compile(r"contiguous|view size is not compatible|stride",
 @dataclass
 class Verdict:
     ok: bool
-    kind: str = "pass"  # pass | invalid | exception | shape | nan_mismatch | numeric | input_mutated | nondeterministic
+    # pass | invalid | exception | shape | nan_mismatch | numeric | input_mutated | nondeterministic
+    # | out_of_bounds | data_race (memcheck.py, CPU interpreter only)
+    kind: str = "pass"
     detail: str = ""
     stats: dict[str, Any] = field(default_factory=dict)
     # Interpreter coverage features of the first kernel run (see coverage.py);
@@ -114,16 +116,30 @@ def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float, atol
 
 
 def check(target: Target, case: Case, device: str, tracer=None) -> Verdict:
-    with tuning.case_tuning(case.tune) as configs:
-        verdict, features = _check(target, case, device, tracer)
+    constants = getattr(tracer, "constants", None)
+    with tuning.case_tuning(case.tune) as configs, memcheck.watch(constants) as violations:
+        verdict, features = _check(target, case, device, tracer, violations)
     verdict.features = frozenset(features)
     verdict.configs = dict(configs)
     return verdict
 
 
-def _check(target: Target, case: Case, device: str, tracer) -> tuple[Verdict, set]:
+def _memory_verdict(violations: list, exc_text: str = "") -> Optional[Verdict]:
+    """A failing Verdict for the first memory or race violation of the kernel run."""
+    if not violations:
+        return None
+    first = violations[0]
+    detail = first.detail
+    if len(violations) > 1:
+        detail += f"\n({len(violations) - 1} more violation(s) in the same run)"
+    if exc_text:
+        detail += "\nthe run then raised:\n" + exc_text
+    return Verdict(False, first.kind, detail)
+
+
+def _check(target: Target, case: Case, device: str, tracer, violations: list) -> tuple[Verdict, set]:
     if target.mode == "backward":
-        return _check_backward(target, case, device, tracer)
+        return _check_backward(target, case, device, tracer, violations)
     inputs = build_inputs(target, case, device)
     ref_inputs = {k: v.detach().to("cpu", torch.float64) if v.dtype.is_floating_point else v.cpu() for k, v in inputs.items()}
 
@@ -143,11 +159,19 @@ def _check(target: Target, case: Case, device: str, tracer) -> tuple[Verdict, se
             outs = _as_tuple(target.kernel(**inputs, **case.params))
         _sync(device)
     except Exception as exc:  # noqa: BLE001
+        memory = _memory_verdict(violations, traceback.format_exc(limit=6))
+        if memory:
+            return memory, features
         # Loudly refusing a non-contiguous input is a documented limitation,
         # not a bug. Silently wrong answers on such inputs are still caught.
         if case.layout == "padded" and _LAYOUT_REJECTION.search(str(exc)):
             return Verdict(True, "invalid", f"kernel rejects non-contiguous input: {exc}"), features
         return Verdict(False, "exception", traceback.format_exc(limit=6)), features
+
+    # An illegal access or a race comes first: the values after it mean little.
+    memory = _memory_verdict(violations)
+    if memory:
+        return memory, features
 
     if len(outs) != len(refs):
         return Verdict(False, "shape", f"kernel returned {len(outs)} tensors, reference {len(refs)}"), features
@@ -269,7 +293,7 @@ def _same_dtype_reference_errors(target: Target, case: Case, names, upstream, re
     return errs
 
 
-def _check_backward(target: Target, case: Case, device: str, tracer) -> tuple[Verdict, set]:
+def _check_backward(target: Target, case: Case, device: str, tracer, violations: list) -> tuple[Verdict, set]:
     names = target.differentiable_inputs()
     inputs = build_inputs(target, case, device)
     ref_inputs = {k: v.detach().to("cpu", torch.float64) if v.dtype.is_floating_point else v.cpu() for k, v in inputs.items()}
@@ -291,9 +315,16 @@ def _check_backward(target: Target, case: Case, device: str, tracer) -> tuple[Ve
             grads, upstream = _forward_backward(target.kernel, inputs, case.params, names, case, device)
         _sync(device)
     except Exception as exc:  # noqa: BLE001
+        memory = _memory_verdict(violations, traceback.format_exc(limit=6))
+        if memory:
+            return memory, features
         if case.layout == "padded" and _LAYOUT_REJECTION.search(str(exc)):
             return Verdict(True, "invalid", f"kernel rejects non-contiguous input: {exc}"), features
         return Verdict(False, "exception", traceback.format_exc(limit=6)), features
+
+    memory = _memory_verdict(violations)
+    if memory:
+        return memory, features
 
     # The upstream grads as generated: the kernel may have overwritten its copy.
     seen_upstream = upstream
