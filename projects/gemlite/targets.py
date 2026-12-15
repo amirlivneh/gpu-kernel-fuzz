@@ -13,7 +13,6 @@ by sum_k |x| * (|q * scale| + |zero * scale|) (Target.atol_scale), and the
 output rounding goes in rtol.
 """
 
-import os
 import types
 
 import torch
@@ -21,37 +20,35 @@ import torch
 from gpu_kernel_fuzz import Dim, Params, Target, Tensor
 
 
-def _stub_cuda_queries():
-    """Let GemLite import and launch on a CPU-only machine (Triton interpreter).
+def load_gemlite():
+    """Import GemLite, on a CPU-only machine too (Triton interpreter).
 
-    It reads the compute capability and SM count at import time and keeps
-    per-GPU lookup tables indexed by device index. A100 values are reported,
-    which selects GemLite's a100 tuning configs.
+    GemLite reads the compute capability and SM count at import time and keeps
+    per-GPU lookup tables indexed by device index. Without a GPU, A100 values
+    are reported (selecting GemLite's a100 tuning configs) and the GEMV table
+    is made indexable by a CPU tensor's device index (None). Kept as one
+    function so standalone reproducers carry it along.
     """
-    props = types.SimpleNamespace(name="NVIDIA A100-SXM4-80GB", multi_processor_count=108, major=8, minor=0)
-    torch.cuda.get_device_capability = lambda *a, **k: (8, 0)
-    torch.cuda.get_device_properties = lambda *a, **k: props
+    if not torch.cuda.is_available():
+        props = types.SimpleNamespace(name="NVIDIA A100-SXM4-80GB", multi_processor_count=108, major=8, minor=0)
+        torch.cuda.get_device_capability = lambda *a, **k: (8, 0)
+        torch.cuda.get_device_properties = lambda *a, **k: props
+    import gemlite
+    import gemlite.triton_kernels.gemv_kernels as gemv_kernels
+
+    if not torch.cuda.is_available() and not getattr(gemv_kernels, "_cpu_table", False):
+
+        class CpuIndexed(list):
+            def __getitem__(self, i):
+                return list.__getitem__(self, 0 if i is None else i)
+
+        fp4 = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]
+        gemv_kernels.fp4_mapping = CpuIndexed([torch.tensor(fp4, dtype=torch.int8)])
+        gemv_kernels._cpu_table = True
+    return gemlite
 
 
-_ON_CPU = os.environ.get("TRITON_INTERPRET") == "1" or not torch.cuda.is_available()
-if _ON_CPU:
-    _stub_cuda_queries()
-
-from gemlite import DType, GemLiteLinearTriton  # noqa: E402
-
-if _ON_CPU:
-    import gemlite.triton_kernels.gemv_kernels as _gemv_kernels
-
-    class _CpuIndexed(list):
-        # CPU tensors have device.index None; GemLite indexes per-GPU tables by it.
-        def __getitem__(self, i):
-            return list.__getitem__(self, 0 if i is None else i)
-
-    _gemv_kernels.fp4_mapping = _CpuIndexed(
-        [torch.tensor([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], dtype=torch.int8)]
-    )
-
-DTYPES = {torch.float16: DType.FP16, torch.bfloat16: DType.BF16}
+load_gemlite()
 
 ROWS = Dim(min=1, max=128, hints=(1, 2, 8, 16, 17, 32, 33, 64, 128))
 ONE_ROW = Dim(min=1, max=1, hints=(1,))
@@ -83,26 +80,43 @@ def _dequant_terms(q, scales, zeros, nbits, group_size):
     return _codes(q, nbits).double() * s, z * s
 
 
-def _make_kernel(matmul_type):
-    def kernel(x, q, scales, zeros, nbits, group_size, fma_mode):
-        n, k = q.shape
-        dt = DTYPES[x.dtype]
-        layer = GemLiteLinearTriton(nbits, group_size, k, n, input_dtype=dt, output_dtype=dt)
-        layer.pack(
-            _codes(q, nbits).to(torch.uint8).contiguous(),
-            _groups(scales, group_size).contiguous(),
-            _groups(zeros, group_size).contiguous(),
-            fma_mode=fma_mode,
-        )
-        return layer.forward_manual(x, matmul_type)
+def gemlite_linear(q, scales, zeros, nbits, group_size, fma_mode, dtype):
+    """A GemLiteLinearTriton layer packed from 0..2^nbits-1 codes, scales and zeros."""
+    gemlite = load_gemlite()
+    n, k = q.shape
+    dt = {torch.float16: gemlite.DType.FP16, torch.bfloat16: gemlite.DType.BF16}[dtype]
+    layer = gemlite.GemLiteLinearTriton(nbits, group_size, k, n, input_dtype=dt, output_dtype=dt)
+    return layer.pack(
+        (q & ((1 << nbits) - 1)).to(torch.uint8).contiguous(),
+        scales[:, ::group_size].contiguous(),
+        zeros[:, ::group_size].contiguous(),
+        fma_mode=fma_mode,
+    )
 
-    kernel.__name__ = f"gemlite_{matmul_type.lower()}"
-    return kernel
+
+def gemm(x, q, scales, zeros, nbits, group_size, fma_mode):
+    return gemlite_linear(q, scales, zeros, nbits, group_size, fma_mode, x.dtype).forward_manual(x, "GEMM")
+
+
+def gemm_splitk(x, q, scales, zeros, nbits, group_size, fma_mode):
+    return gemlite_linear(q, scales, zeros, nbits, group_size, fma_mode, x.dtype).forward_manual(x, "GEMM_SPLITK")
+
+
+def gemv(x, q, scales, zeros, nbits, group_size, fma_mode):
+    return gemlite_linear(q, scales, zeros, nbits, group_size, fma_mode, x.dtype).forward_manual(x, "GEMV")
+
+
+def gemv_splitk(x, q, scales, zeros, nbits, group_size, fma_mode):
+    return gemlite_linear(q, scales, zeros, nbits, group_size, fma_mode, x.dtype).forward_manual(x, "GEMV_SPLITK")
+
+
+def gemv_revsplitk(x, q, scales, zeros, nbits, group_size, fma_mode):
+    return gemlite_linear(q, scales, zeros, nbits, group_size, fma_mode, x.dtype).forward_manual(x, "GEMV_REVSPLITK")
 
 
 def reference(x, q, scales, zeros, nbits, group_size, fma_mode):
     qs, zs = _dequant_terms(q, scales, zeros, nbits, group_size)
-    return x @ (qs - zs).T
+    return x @ (qs - zs).to(x.dtype).T
 
 
 def error_scale(x, q, scales, zeros, nbits, group_size, fma_mode):
@@ -120,10 +134,10 @@ INPUTS = [
 ]
 
 
-def _target(name, matmul_type, rows, description):
+def _target(kernel, matmul_type, rows, description):
     return Target(
-        name,
-        _make_kernel(matmul_type),
+        kernel.__name__,
+        kernel,
         reference,
         INPUTS,
         {"M": rows, "K": K, "N": N},
@@ -132,14 +146,16 @@ def _target(name, matmul_type, rows, description):
         params=_params,
         atol_scale=error_scale,
         description=description,
+        api=f"GemLiteLinearTriton.forward_manual(x, '{matmul_type}')",
+        api_package="gemlite",
     )
 
 
 TARGETS = [
-    _target("gemm", "GEMM", ROWS, "A16Wn GEMM (1/2/4/8-bit weights, groupwise scale and zero)"),
-    _target("gemm_splitk", "GEMM_SPLITK", ROWS, "A16Wn split-K GEMM"),
+    _target(gemm, "GEMM", ROWS, "A16Wn GEMM (1/2/4/8-bit weights, groupwise scale and zero)"),
+    _target(gemm_splitk, "GEMM_SPLITK", ROWS, "A16Wn split-K GEMM"),
     # GemLite only dispatches its GEMV kernels for a single row.
-    _target("gemv", "GEMV", ONE_ROW, "A16Wn GEMV (one activation row)"),
-    _target("gemv_splitk", "GEMV_SPLITK", ONE_ROW, "A16Wn split-K GEMV"),
-    _target("gemv_revsplitk", "GEMV_REVSPLITK", ONE_ROW, "A16Wn reverse split-K GEMV"),
+    _target(gemv, "GEMV", ONE_ROW, "A16Wn GEMV (one activation row)"),
+    _target(gemv_splitk, "GEMV_SPLITK", ONE_ROW, "A16Wn split-K GEMV"),
+    _target(gemv_revsplitk, "GEMV_REVSPLITK", ONE_ROW, "A16Wn reverse split-K GEMV"),
 ]

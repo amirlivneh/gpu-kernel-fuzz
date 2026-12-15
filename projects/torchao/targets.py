@@ -71,7 +71,7 @@ def hqq_int4_mm(a, q, scales, zeros, group_size, signed):
 
 
 def hqq_int4_mm_ref(a, q, scales, zeros, group_size, signed):
-    return a @ _hqq_dequant(q, scales, zeros, group_size, signed)
+    return a @ _hqq_dequant(q, scales, zeros, group_size, signed).to(a.dtype)
 
 
 def hqq_int4_mm_scale(a, q, scales, zeros, group_size, signed):
@@ -86,7 +86,7 @@ def hqq_int4_mm_t(a, q, scales, zeros, group_size, signed):
 
 
 def hqq_int4_mm_t_ref(a, q, scales, zeros, group_size, signed):
-    return a @ _hqq_dequant(q, scales, zeros, group_size, signed).T
+    return a @ _hqq_dequant(q, scales, zeros, group_size, signed).to(a.dtype).T
 
 
 def hqq_int4_mm_t_scale(a, q, scales, zeros, group_size, signed):
@@ -286,6 +286,7 @@ TARGETS = [
         params=_hqq_group_params,
         atol_scale=hqq_int4_mm_scale,
         description="int4 weight (packed 2 per byte, groupwise scale and zero) x fp16/bf16 activation GEMM",
+        api="triton_mixed_mm",
     ),
     Target(
         "hqq_int4_mm_transposed",
@@ -298,6 +299,7 @@ TARGETS = [
         params=_hqq_group_params,
         atol_scale=hqq_int4_mm_t_scale,
         description="hqq_int4_mm with transposed=True: (M x N) @ dequant(W)^T",
+        api="triton_mixed_mm(transposed=True)",
     ),
     Target(
         "int8_mm",
@@ -315,6 +317,7 @@ TARGETS = [
         tolerances={torch.float32: (1e-30, 1e-6), torch.float16: (1e-30, 1.5e-3), torch.bfloat16: (1e-30, 1.2e-2)},
         params=Params(scalar_col_scale=(False, False, False, True)),
         description="int8 x int8 -> int32 GEMM, scaled by per-row and per-column (or scalar) scales",
+        api="scaled_int8_mm",
     ),
     Target(
         "fp8_act_quant",
@@ -339,6 +342,7 @@ TARGETS = [
         params=_block_params,
         atol_scale=fp8_act_quant_lhs_scale,
         description="float8 e4m3 activation quantization for training, 1 x block_size groups",
+        api="triton_fp8_blockwise_act_quant_lhs",
     ),
     Target(
         "fp8_weight_quant_rhs",
@@ -350,6 +354,7 @@ TARGETS = [
         values=QUANT_VALUES,
         atol_scale=fp8_weight_quant_rhs_scale,
         description="float8 e4m3 weight quantization for training, 128 x 128 blocks",
+        api="triton_fp8_blockwise_weight_quant_rhs",
     ),
     Target(
         "fp8_blockwise_gemm",
@@ -366,6 +371,7 @@ TARGETS = [
         tolerances=FP8_GEMM_TOL,
         atol_scale=fp8_blockwise_gemm_scale,
         description="float8 x float8 GEMM with 1x128 activation and 128x128 weight scales, bf16 output (inference)",
+        api="blockwise_fp8_gemm",
     ),
     Target(
         "fp8_gemm_1x128_128x128",
@@ -382,5 +388,6 @@ TARGETS = [
         tolerances=FP8_GEMM_F32_TOL,
         atol_scale=fp8_gemm_1x128_128x128_scale,
         description="float8 x float8 GEMM with 1x128 / 128x128 scales, fp32 output (training)",
+        api="triton_fp8_gemm_1x128_128x128",
     ),
 ]

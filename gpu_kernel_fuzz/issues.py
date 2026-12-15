@@ -69,7 +69,7 @@ def signature(project: str, finding: dict) -> str:
 
 # Bump when the issue layout changes: open issues in an older layout are
 # rewritten in place the next time their finding is seen.
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 _FORMAT_RE = re.compile(r"<!-- gpu-kernel-fuzz-format: (\d+) -->")
 _FIRST_SEEN_RE = re.compile(r"^First seen: (.*?)(?:, device `[^`]*`)?$", re.MULTILINE)
 

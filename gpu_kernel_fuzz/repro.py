@@ -103,7 +103,7 @@ class ReproResult:
 
     @property
     def reproduced(self) -> bool:
-        return bool(self.returncode)
+        return bool(self.returncode) and self.stats is not None
 
 
 # --- Source extraction -------------------------------------------------------
@@ -198,7 +198,13 @@ def _inputs_code(target: Target, case: Case) -> list[str]:
         dist = arg.values or case.values
         if generated:
             # Every tensor draws from the generator in order, even small ones.
-            if dtype.is_floating_point:
+            if dtype.is_floating_point and dist == "sparse":
+                # Half the elements zero, and (2D and up) half the rows all zero.
+                expr = f"torch.randn({shape!r}, generator=gen) * (torch.rand({shape!r}, generator=gen) < 0.5)"
+                if len(shape) >= 2:
+                    expr += f" * (torch.rand({shape[:-1] + (1,)!r}, generator=gen) < 0.5)"
+                expr = f"({expr})"
+            elif dtype.is_floating_point:
                 expr = _DIST_EXPR[dist].replace("shape", repr(shape))
                 if " * " in expr or " + " in expr:
                     expr = f"({expr})"
@@ -309,6 +315,34 @@ def _forward_code(target: Target, kind: str, case: Case, kfn: str, rfn: str, api
         f"pytorch = {_call(rfn, ['*make_inputs()'], p)}  # the same reference in {case.dtype}, for scale",
         "",
     ]
+    if target.atol_scale is not None:
+        # The kernel's allowed rounding grows with the size of the terms it
+        # sums (e.g. sum_k |a * w| for a matmul), not with |out|.
+        sname = target.atol_scale.__name__
+        scale_call = f"{sname}(" + ", ".join([f"exact({a})" for a in names] + [f"{k}={v!r}" for k, v in p.items()]) + ")"
+        check = (
+            "    allowed = {atol!r} * s + {rtol!r} * e.abs()\n"
+            "    err = (o.cpu().double() - e).abs()\n"
+            "    assert bool((err <= allowed).all()), "
+            "f\"{{int((~(err <= allowed)).sum())}} of {{err.numel()}} elements outside the allowed error\""
+        ).format(atol=atol, rtol=rtol)
+        lines += [f"scale = {scale_call}  # per-element atol multiplier"]
+        if is_tuple:
+            lines += [
+                "scales = scale if isinstance(scale, tuple) else (scale,) * len(out)",
+                "for i, (o, e, t, s) in enumerate(zip(out, expected, pytorch, scales)):",
+                f'    print(f"output {{i}}: max abs error {api} {{(o.cpu().double() - e).abs().max().item():.3g}}, '
+                f'PyTorch {case.dtype} {{(t.cpu().double() - e).abs().max().item():.3g}}")',
+                check,
+            ]
+        else:
+            lines += [
+                f'print(f"max abs error: {api} {{(out.cpu().double() - expected).abs().max().item():.3g}}, '
+                f'PyTorch {case.dtype} {{(pytorch.cpu().double() - expected).abs().max().item():.3g}}")',
+                "o, e, s = out, expected, scale",
+                check.replace("\n    ", "\n").removeprefix("    "),
+            ]
+        return lines
     if is_tuple:
         lines += [
             "for i, (o, e, t) in enumerate(zip(out, expected, pytorch)):",
@@ -436,8 +470,9 @@ def make_script(target: Target, case: Case, kind: str) -> ReproResult:
     module = sys.modules[target.kernel.__module__]
     imports, defs, order = _module_parts(module)
     kfn, rfn = target.kernel.__name__, target.reference.__name__
-    need_defs, need_imports = _closure([kfn, rfn], imports, defs)
-    api = _api_name(kfn, imports, defs)
+    roots = [kfn, rfn] + ([target.atol_scale.__name__] if target.atol_scale is not None else [])
+    need_defs, need_imports = _closure(roots, imports, defs)
+    api = target.api or _api_name(kfn, imports, defs)
     import_lines = ["import torch"] + [imports[n][0] for n in need_imports if n != "torch"]
     def_src = [defs[n][0] for n in order if n in need_defs]
     code = (_backward_code if target.mode == "backward" else _forward_code)(target, kind, case, kfn, rfn, api)
@@ -581,7 +616,13 @@ def run_script(
                 result.stats = json.load(fh)["stats"]
         except (OSError, ValueError, KeyError):
             result.stats = None
-        if code and result.stats is None:
+        # A wrong-answer reproducer shows the bug by failing its assertion;
+        # any other error (an import or name error, say) means the script is
+        # broken, not that the bug reproduced.
+        expected = kind == "exception" or kind.startswith("sanitizer") or any("AssertionError" in l for l in lines)
+        if code and not expected:
+            result.stats = None
+        elif code and result.stats is None:
             result.stats = {"kind": kind}
     return result
 
@@ -626,6 +667,8 @@ def distribution_of(module_name: str) -> list[str]:
 
 def api_package(target: Target) -> str:
     """Top-level module of the upstream API the target calls."""
+    if target.api_package:
+        return target.api_package
     module = sys.modules[target.kernel.__module__]
     imports, defs, _ = _module_parts(module)
     api = _api_name(target.kernel.__name__, imports, defs)
