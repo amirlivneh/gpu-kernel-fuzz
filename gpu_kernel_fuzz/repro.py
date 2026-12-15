@@ -30,7 +30,7 @@ from typing import Optional
 
 import torch
 
-from .case import Case, build_inputs, dtype_name, view_plan
+from .case import VALUE_MAPS, Case, build_inputs, dtype_name, view_plan
 from .oracle import _GRAD_SEED_OFFSET
 from .spec import Target
 
@@ -216,6 +216,8 @@ def _inputs_code(target: Target, case: Case) -> list[str]:
                 expr = f"torch.randint({lo}, {hi}, {shape!r}, generator=gen)"
         else:
             expr = f"torch.tensor({_literal(tensors[arg.name])})"
+        if generated and dtype.is_floating_point and arg.map is not None:
+            expr = VALUE_MAPS[arg.map][1].replace("(v", f"({expr}", 1)
         tdtype = f"torch.{dtype_name(dtype)}"
         plan = view_plan(shape, case.view, pad_rng) if case.layout == "padded" else None
         if plan is not None:
@@ -316,17 +318,28 @@ def _forward_code(target: Target, kind: str, case: Case, kfn: str, rfn: str, api
         "",
     ]
     if target.atol_scale is not None:
-        # The kernel's allowed rounding grows with the size of the terms it
-        # sums (e.g. sum_k |a * w| for a matmul), not with |out|.
-        sname = target.atol_scale.__name__
-        scale_call = f"{sname}(" + ", ".join([f"exact({a})" for a in names] + [f"{k}={v!r}" for k, v in p.items()]) + ")"
+        if target.atol_scale == "output":
+            # Elements are sums that cancel, so one near zero is only as
+            # accurate as the largest elements of the output.
+            largest = "float({e}.abs()[{e}.isfinite()].max()) if {e}.isfinite().any() else 0.0"
+            if is_tuple:
+                scale_call = "tuple(" + largest.format(e="e") + " for e in expected)"
+            else:
+                scale_call = largest.format(e="expected")
+            scale_note = "atol is relative to the largest expected magnitude"
+        else:
+            # The kernel's allowed rounding grows with the size of the terms it
+            # sums (e.g. sum_k |a * w| for a matmul), not with |out|.
+            sname = target.atol_scale.__name__
+            scale_call = f"{sname}(" + ", ".join([f"exact({a})" for a in names] + [f"{k}={v!r}" for k, v in p.items()]) + ")"
+            scale_note = "per-element atol multiplier"
         check = (
             "    allowed = {atol!r} * s + {rtol!r} * e.abs()\n"
             "    err = (o.cpu().double() - e).abs()\n"
             "    assert bool((err <= allowed).all()), "
             "f\"{{int((~(err <= allowed)).sum())}} of {{err.numel()}} elements outside the allowed error\""
         ).format(atol=atol, rtol=rtol)
-        lines += [f"scale = {scale_call}  # per-element atol multiplier"]
+        lines += [f"scale = {scale_call}  # {scale_note}"]
         if is_tuple:
             lines += [
                 "scales = scale if isinstance(scale, tuple) else (scale,) * len(out)",
@@ -440,7 +453,14 @@ def _backward_code(target: Target, kind: str, case: Case, kfn: str, rfn: str, ap
         f"ref = {_call(rfn, [n + '_pt' for n in names], p)}",
         f"torch.autograd.backward({ref_outs}, [g.cpu() for g in grad_out])",
         "",
-        "checks = [" + ", ".join(f"({n!r}, {n}.grad, {n}64.grad, {n}_pt.grad)" for n in grads) + "]",
+        "",
+        "",
+        "def grad(t):",
+        '    """The gradient of t; an input the backward does not use has a zero gradient."""',
+        "    return torch.zeros_like(t) if t.grad is None else t.grad",
+        "",
+        "",
+        "checks = [" + ", ".join(f"({n!r}, grad({n}), grad({n}64), grad({n}_pt))" for n in grads) + "]",
         "for name, got, want, pt in checks:",
         f'    print(f"grad of {{name}}: max abs error {api} {{(got.cpu().double() - want).abs().max().item():.3g}}, '
         f'PyTorch {case.dtype} {{(pt.double() - want).abs().max().item():.3g}}")',
@@ -470,7 +490,7 @@ def make_script(target: Target, case: Case, kind: str) -> ReproResult:
     module = sys.modules[target.kernel.__module__]
     imports, defs, order = _module_parts(module)
     kfn, rfn = target.kernel.__name__, target.reference.__name__
-    roots = [kfn, rfn] + ([target.atol_scale.__name__] if target.atol_scale is not None else [])
+    roots = [kfn, rfn] + ([target.atol_scale.__name__] if callable(target.atol_scale) else [])
     need_defs, need_imports = _closure(roots, imports, defs)
     api = target.api or _api_name(kfn, imports, defs)
     import_lines = ["import torch"] + [imports[n][0] for n in need_imports if n != "torch"]
@@ -570,7 +590,11 @@ def collect_stats(g: dict, kind: str, atol: float, rtol: float) -> Optional[dict
         out, exp, pt = g.get("out"), g.get("expected"), g.get("pytorch")
         if isinstance(out, torch.Tensor):
             out, exp, pt = (out,), (exp,), (pt,)
-        rows = [(f"output {i}", o, e, t, 1.0) for i, (o, e, t) in enumerate(zip(out, exp, pt))]
+        # A plain number per output is the "output" atol scale; a tensor
+        # scale (a callable atol_scale) is not applied here.
+        scales = g.get("scale", 1.0)
+        scales = scales if isinstance(scales, tuple) else (scales,) * len(out)
+        rows = [(f"output {i}", o, e, t, s if isinstance(s, float) else 1.0) for i, (o, e, t, s) in enumerate(zip(out, exp, pt, scales))]
     for what, got, want, pt, scale in rows:
         w = _worst(got, want, atol * scale, rtol)
         if w:

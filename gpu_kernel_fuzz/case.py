@@ -96,6 +96,15 @@ def _values(shape: tuple[int, ...], dist: str, gen: torch.Generator) -> torch.Te
     raise ValueError(f"unknown value distribution: {dist}")
 
 
+# Tensor.map: name -> (function of the drawn float32 values, the same as an
+# expression of `v` for reproducers).
+VALUE_MAPS = {
+    "log_sigmoid": (torch.nn.functional.logsigmoid, "torch.nn.functional.logsigmoid(v)"),
+    "sigmoid": (torch.sigmoid, "torch.sigmoid(v)"),
+    "unit_norm": (lambda v: torch.nn.functional.normalize(v, p=2.0, dim=-1), "torch.nn.functional.normalize(v, p=2.0, dim=-1)"),
+}
+
+
 # Ways a "padded" (not plainly contiguous) input can sit in memory. Each is a
 # view of a larger buffer with the same logical values:
 #   None          rows are the start of wider rows; the padding is zero
@@ -159,6 +168,8 @@ def build_inputs(target: Target, case: Case, device: str) -> dict[str, torch.Ten
         dist = arg.values or case.values
         if dtype.is_floating_point:
             vals = _values(shape, dist, gen)
+            if arg.map is not None:
+                vals = VALUE_MAPS[arg.map][0](vals)
         else:
             if arg.int_range is not None:
                 lo, hi = arg.int_range

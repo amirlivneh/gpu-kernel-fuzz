@@ -19,10 +19,11 @@ against every new upstream commit.
 - Value classes that hit edge paths: all zeros, subnormals, one dominant element, exact ties
 - Every kernel setting (`Params`) and every `@triton.autotune` config, not just the fastest
 - Inputs left unchanged, and two runs bitwise identical
+- Each implementation of an op against the project's own reference for it (fla's chunked, fused and recurrent kernels against its `naive_` functions)
 - Backward passes against float64 autograd (`backward=True`)
 - Compute Sanitizer replay on GPUs (`--sanitize`)
 
-Memory checks, backward and quantized-kernel oracles: [docs/checks.md](docs/checks.md).
+Memory checks, restricted input domains, backward and quantized-kernel oracles: [docs/checks.md](docs/checks.md).
 
 Each report also has a kernel inventory: how many of the upstream project's
 `@triton.jit` kernels a case ran, and which ones no target reaches yet.

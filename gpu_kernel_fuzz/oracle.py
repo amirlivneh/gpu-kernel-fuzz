@@ -34,6 +34,16 @@ def _rejects_layout(case: Case, exc: BaseException) -> bool:
     return False
 
 
+def _documented_limit(target: Target, exc: BaseException) -> bool:
+    """Whether an exception is one the target declares as a documented limit (Target.unsupported)."""
+    seen = 0
+    while exc is not None and seen < 8:
+        if any(re.search(pattern, str(exc)) for pattern in target.unsupported):
+            return True
+        exc, seen = exc.__cause__ or exc.__context__, seen + 1
+    return False
+
+
 @dataclass
 class Verdict:
     ok: bool
@@ -133,6 +143,13 @@ def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float, atol
     return None
 
 
+def _max_finite(t: torch.Tensor) -> float:
+    """Largest finite magnitude in a tensor (0.0 if there is none)."""
+    t = t.detach().to("cpu", torch.float64).abs()
+    t = t[torch.isfinite(t)]
+    return float(t.max()) if t.numel() else 0.0
+
+
 def check(target: Target, case: Case, device: str, tracer=None) -> Verdict:
     constants = getattr(tracer, "constants", None)
     with tuning.case_tuning(case.tune) as configs, memcheck.watch(constants) as violations:
@@ -182,6 +199,8 @@ def _check(target: Target, case: Case, device: str, tracer, violations: list) ->
             return memory, features
         if _rejects_layout(case, exc):
             return Verdict(True, "invalid", f"kernel rejects non-contiguous input: {exc}"), features
+        if _documented_limit(target, exc):
+            return Verdict(True, "invalid", f"kernel does not support this case: {exc}"), features
         return Verdict(False, "exception", traceback.format_exc(limit=6)), features
 
     # An illegal access or a race comes first: the values after it mean little.
@@ -194,7 +213,9 @@ def _check(target: Target, case: Case, device: str, tracer, violations: list) ->
 
     atol, rtol = target.tolerance(case.torch_dtype)
     scales: Any = 1.0
-    if target.atol_scale is not None:
+    if target.atol_scale == "output":
+        scales = [_max_finite(r) for r in refs]
+    elif target.atol_scale is not None:
         scales = target.atol_scale(**ref_inputs, **case.params)
     for i, (out, ref) in enumerate(zip(outs, refs)):
         scale = scales[i] if isinstance(scales, (tuple, list)) else scales
@@ -202,6 +223,11 @@ def _check(target: Target, case: Case, device: str, tracer, violations: list) ->
         # setting such as output_dtype or loss_dtype) is allowed its dtype's
         # rounding.
         o_atol, o_rtol = DEFAULT_TOLERANCES.get(out.dtype, (0.0, 0.0)) if isinstance(out, torch.Tensor) else (0.0, 0.0)
+        if target.atol_scale == "output" and out.dtype.is_floating_point:
+            # Never ask for more than the dtype can hold near zero: a few
+            # steps of its subnormal spacing.
+            fi = torch.finfo(out.dtype)
+            scale = max(scale, 8 * fi.smallest_normal * fi.eps / max(atol, o_atol))
         failure = compare(out, ref, max(atol, o_atol), max(rtol, o_rtol), atol_scale=scale)
         if failure:
             if len(outs) > 1:
@@ -336,6 +362,8 @@ def _check_backward(target: Target, case: Case, device: str, tracer, violations:
             return memory, features
         if _rejects_layout(case, exc):
             return Verdict(True, "invalid", f"kernel rejects non-contiguous input: {exc}"), features
+        if _documented_limit(target, exc):
+            return Verdict(True, "invalid", f"kernel does not support this case: {exc}"), features
         return Verdict(False, "exception", traceback.format_exc(limit=6)), features
 
     memory = _memory_verdict(violations)
@@ -373,11 +401,6 @@ def _check_backward(target: Target, case: Case, device: str, tracer, violations:
     # Gradient elements are sums of products of upstream grads and saved
     # activations, which cancel. Measure atol against the largest finite
     # magnitude of the upstream grad and of the expected gradient.
-    def _max_finite(t):
-        t = t.detach().to("cpu", torch.float64).abs()
-        t = t[torch.isfinite(t)]
-        return float(t.max()) if t.numel() else 0.0
-
     upstream_scale = max([_max_finite(g) for g in upstream if g is not None] + [0.0])
     same_dtype_errs = None
     for i, (name, got, want) in enumerate(zip(names, grads, ref_grads)):

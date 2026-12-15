@@ -70,8 +70,10 @@ and SGLang targets share.
 Useful `Target` options: `dtypes`, `tolerances` (per dtype `(atol, rtol)`),
 `params` (the kernel's settings, see below), `noncontiguous`,
 `check_determinism`, `mutates_inputs`, `max_numel`, `values`, `atol_scale`,
-and for backward
+`unsupported`, and for backward
 passes `backward`, `grad_inputs`, `grad_tolerances`, `mutates_grad_output`.
+A `Tensor` takes `dtype`, `values`, `int_range` and `map` (a restricted
+domain such as log-space gates; see [checks.md](checks.md)).
 
 ## Settings and autotune configs
 

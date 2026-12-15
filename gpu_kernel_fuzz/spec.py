@@ -81,6 +81,13 @@ class Tensor:
     # [0, size of the last dim), which suits indices. Quantized weights use
     # e.g. (0, 16) for 4-bit codes or (-128, 128) for int8.
     int_range: Optional[tuple[int, int]] = None
+    # Named function applied to the drawn values before they are rounded to
+    # the dtype (see case.VALUE_MAPS), for arguments with a restricted
+    # domain: "log_sigmoid" (log-space decay gates, <= 0), "sigmoid" (rates
+    # in [0, 1]), "unit_norm" (rows of L2 norm 1, e.g. delta-rule keys). The
+    # kernel and the reference then see the same rounded values, which a
+    # map inside the target's wrappers could not give them.
+    map: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -207,7 +214,15 @@ class Target:
     # sum_k |a_ik| * |b_kj| rather than with |out|: return that, and set
     # atol to the per-unit rounding the kernel is allowed (for example the
     # compute dtype's epsilon when weights are dequantized into it).
-    atol_scale: Optional[Callable[..., Any]] = None
+    # The string "output" scales atol by the largest finite magnitude of
+    # each expected output instead: for kernels whose elements are sums that
+    # cancel (attention and recurrent state updates), an element near zero
+    # is only as accurate as the largest elements around it.
+    atol_scale: Any = None
+    # Regular expressions for errors that state a documented limit of the
+    # kernel (for example "requires even K and V"). A case that raises one is
+    # invalid, not a finding; any other exception still is.
+    unsupported: tuple[str, ...] = ()
     # Upstream API named in issue titles and reproducers, when the wrapper
     # does not call it through a module-level import (default: detected).
     api: str = ""

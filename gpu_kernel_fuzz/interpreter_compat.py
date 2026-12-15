@@ -504,6 +504,74 @@ def _patch_range() -> None:
     interpreter._patch_lang_core = patch_lang_core
 
 
+def _patch_builtin_range() -> None:
+    """Make ``for i in range(n)`` in a kernel yield scalar tensors.
+
+    Compiled Triton treats the builtin ``range`` in a kernel like
+    ``tl.range``: the induction variable is an int32 scalar, and kernels call
+    tensor methods on it (fla's chunk kernels do ``i_t.to(tl.int64)``). The
+    interpreter runs the loop as plain Python, so the variable is an int and
+    the method call fails. The kernel's source is rewritten so loops over
+    ``range(...)`` use the tensor range.
+    """
+    import ast
+    import operator
+
+    from triton.runtime import interpreter
+
+    def tensor_range(*args):
+        for i in range(*(operator.index(getattr(a, "value", a)) for a in args)):
+            yield interpreter._implicit_cvt(i)
+
+    transformer = interpreter.ASTTransformer
+    previous = getattr(transformer, "visit_For", transformer.generic_visit)
+
+    def visit_For(self, node):
+        node = previous(self, node)
+        it = node.iter
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id == "range" and not it.keywords:
+            it.func = ast.copy_location(ast.Name(id="_gkf_tensor_range", ctx=ast.Load()), it.func)
+        return node
+
+    transformer.visit_For = visit_For
+
+    rewriter = interpreter.FunctionRewriter
+    compile_and_exec = rewriter._compile_and_exec
+
+    def _compile_and_exec(self, transformed_ast):
+        self.fn.__globals__.setdefault("_gkf_tensor_range", tensor_range)
+        return compile_and_exec(self, transformed_ast)
+
+    rewriter._compile_and_exec = _compile_and_exec
+
+
+def _patch_comparison_dtype() -> None:
+    """Give comparison results the int1 type.
+
+    The interpreter labels the result of a comparison with the type of its
+    left operand (int64 for ``i < T``) although the data is boolean. When
+    such a scalar is broadcast against a vector mask, as in
+    ``tl.load(p, mask=m & (i < T))``, the splat converts it to that integer
+    type and the load fails with "mask has unsupported dtype". Compiled
+    Triton types every comparison as int1.
+    """
+    import triton.language as tl
+    from triton.runtime import interpreter
+
+    builder = interpreter.InterpreterBuilder
+
+    def typed(compare):
+        def create(self, lhs, rhs):
+            out = compare(self, lhs, rhs)
+            return interpreter.TensorHandle(np.asarray(out.data).astype(np.bool_), tl.int1)
+
+        return create
+
+    for name in dir(builder):
+        if name.startswith(("create_icmp", "create_fcmp")):
+            setattr(builder, name, typed(getattr(builder, name)))
+
+
 def _patch_autotune() -> None:
     import zlib
 
@@ -634,6 +702,8 @@ def install() -> bool:
         _patch_float_downcast()
         _patch_float8_upcast()
         _patch_range()
+        _patch_builtin_range()
+        _patch_comparison_dtype()
         _patch_driver()
         _patch_autotune()
         _patch_nested_calls()

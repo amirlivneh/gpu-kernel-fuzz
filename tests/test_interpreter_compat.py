@@ -144,6 +144,36 @@ def test_range_loop_variable_is_a_scalar_tensor():
     torch.testing.assert_close(out, (torch.arange(8) * 0.5).to(torch.int32))
 
 
+@triton.jit
+def _builtin_range_kernel(out_ptr, N: tl.constexpr):
+    for k in range(N):
+        # As with tl.range, compiled code makes k a scalar tensor with methods.
+        tl.store(out_ptr + k, k.to(tl.int64) * 3)
+
+
+def test_builtin_range_loop_variable_is_a_scalar_tensor():
+    out = torch.zeros(8, dtype=torch.int64)
+    _builtin_range_kernel[(1,)](out, 8)
+    torch.testing.assert_close(out, torch.arange(8) * 3)
+
+
+@triton.jit
+def _scalar_mask_kernel(x_ptr, y_ptr, idx_ptr, N: tl.constexpr, T):
+    offs = tl.arange(0, 8)
+    i = tl.load(idx_ptr).to(tl.int64)
+    # A vector mask and a scalar comparison of int64 values: both are int1.
+    x = tl.load(x_ptr + offs, mask=(offs < N) & (i < T), other=0.0)
+    tl.store(y_ptr + offs, x, mask=offs < N)
+
+
+def test_scalar_comparison_combines_with_a_vector_mask():
+    x, y = torch.arange(8.0), torch.full((8,), -1.0)
+    _scalar_mask_kernel[(1,)](x, y, torch.tensor([1], dtype=torch.int32), 5, 20)
+    torch.testing.assert_close(y, torch.tensor([0.0, 1, 2, 3, 4, -1, -1, -1]))
+    _scalar_mask_kernel[(1,)](x, y, torch.tensor([30], dtype=torch.int32), 5, 20)
+    torch.testing.assert_close(y, torch.tensor([0.0, 0, 0, 0, 0, -1, -1, -1]))
+
+
 @triton.autotune(
     configs=[triton.Config({"BLOCK": b}) for b in (16, 32, 64, 128)],
     key=["N"],

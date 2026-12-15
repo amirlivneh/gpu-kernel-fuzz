@@ -37,6 +37,30 @@ Value classes beyond `normal`, `small`, `large`, `mixed_scale` and
 per row) and `ties` (few distinct values, so maxima and sort orders tie).
 A target lists the classes that are legal for it with `values=`.
 
+## Restricted input domains and differential references
+
+Some arguments only make sense in a range: log-space decay gates are at most
+zero, mixing rates lie in [0, 1], delta-rule keys have unit norm. `Tensor(...,
+map="log_sigmoid" | "sigmoid" | "unit_norm")` applies that function to the
+drawn values before they are rounded to the case dtype, so every value class
+still reaches the argument (a `peaked` gate is a gate that is fully open or
+fully shut) and the kernel and the reference get the same rounded numbers.
+
+A reference can be another implementation of the same op instead of a formula.
+The flash-linear-attention sequence targets compare each chunked,
+fused-chunk, fused-recurrent and parallel kernel with fla's own `naive_`
+function for that op, over the kernel's settings: initial and final states,
+state layout, reversed recurrences, in-kernel normalization and packed
+variable-length batches (`cu_seqlens`, checked one sequence at a time).
+Elements of such outputs are sums that cancel, so these targets set
+`atol_scale="output"`: atol is relative to the largest finite element of each
+expected output, never below a few steps of the output dtype's subnormal
+spacing.
+
+`Target(unsupported=(r"requires even K and V",))` lists errors that state a
+documented limit of the kernel. A case that raises one is invalid, not a
+finding; any other exception still is.
+
 ## Kernel inventory
 
 The report counts the `@triton.jit` functions in the packages a project's

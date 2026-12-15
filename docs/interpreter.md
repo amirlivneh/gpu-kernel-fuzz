@@ -13,9 +13,12 @@ scalars, bfloat16 arithmetic, comparisons, reductions, `tl.dot`, `tl.fma`,
 patterns, and float downcasts truncate (fp32 to bf16) or round without
 carrying into the exponent (fp32 31.08 to fp8 e4m3 gave 16, not 32); float8
 casts also overflow 448 into 256 and turn NaN into 384. Without a GPU,
-`triton.runtime.driver.active` raises "0 active drivers", `tl.range` loop
-variables are Python ints rather than int32 scalars, and `@triton.autotune`
-benchmarks every config through the interpreter.
+`triton.runtime.driver.active` raises "0 active drivers", `tl.range` and
+`range` loop variables are Python ints rather than int32 scalars (so
+`i.to(tl.int64)` fails), a comparison is typed like its left operand rather
+than int1 (so `mask=m & (i < T)` with an int64 scalar fails with "mask has
+unsupported dtype"), and `@triton.autotune` benchmarks every config through
+the interpreter.
 `gpu_kernel_fuzz/interpreter_compat.py` patches these in the fuzzer's process
 before a project is loaded: casts go through PyTorch with the GPU's rounding
 and saturation, a CPU driver answers target and device-property queries, and
