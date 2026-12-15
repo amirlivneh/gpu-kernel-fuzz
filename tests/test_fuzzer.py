@@ -274,3 +274,16 @@ def test_atol_scale_tensor_and_overflow_edge():
         assert compare(torch.tensor([65504.0]).half(), r, 0.0, 1e-3) is None
         assert compare(torch.tensor([float("inf")]).half(), r, 0.0, 1e-3) is None
     assert compare(torch.tensor([float("inf")]).half(), torch.tensor([40000.0], dtype=torch.float64), 0.0, 1e-3) is not None
+
+
+def test_repro_inputs_match_for_sparse_values_and_int_ranges():
+    from gpu_kernel_fuzz.repro import _inputs_code
+
+    t = _quant_target()
+    case = Case("quant", {"M": 64, "K": 128}, "float32", "sparse", "contiguous", 3)
+    body = "\n".join(_inputs_code(t, case))
+    ns = {"torch": torch, "device": "cpu"}
+    exec("def make_inputs():\n" + "\n".join("    " + line for line in body.splitlines()), ns)
+    got = ns["make_inputs"]()
+    want = build_inputs(t, case, "cpu")
+    assert torch.equal(got[0], want["x"]) and torch.equal(got[1], want["q"])

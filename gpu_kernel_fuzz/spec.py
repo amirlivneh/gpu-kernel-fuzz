@@ -208,6 +208,11 @@ class Target:
     # atol to the per-unit rounding the kernel is allowed (for example the
     # compute dtype's epsilon when weights are dequantized into it).
     atol_scale: Optional[Callable[..., Any]] = None
+    # Upstream API named in issue titles and reproducers, when the wrapper
+    # does not call it through a module-level import (default: detected).
+    api: str = ""
+    # Top-level package of that API, for the versions section of issues.
+    api_package: str = ""
 
     def tolerance(self, dtype: torch.dtype) -> tuple[float, float]:
         if self.mode == "backward":
