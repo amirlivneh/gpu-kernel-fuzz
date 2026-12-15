@@ -149,11 +149,20 @@ def pin_autotune_config(module, name, config):
                 parts.append(f"{attr}={value}")
         return ", ".join(parts)
 
-    tuner = getattr(importlib.import_module(module), name)
-    while not isinstance(tuner, Autotuner):
-        tuner = tuner.fn
-    tuner.configs = [c for c in tuner.configs if describe(c) == config] or tuner.configs
-    tuner.cache.clear()
+    def unwrap(obj):
+        for _ in range(8):
+            if isinstance(obj, Autotuner):
+                return obj
+            obj = getattr(obj, "fn", None)
+        return None
+
+    # The kernel can be autotuned under other names (several config lists
+    # for one kernel): pin every autotuner in the module that wraps it.
+    tuners = [t for t in map(unwrap, vars(importlib.import_module(module)).values()) if t is not None]
+    for tuner in tuners:
+        if getattr(tuner.base_fn, "__name__", None) == name:
+            tuner.configs = [c for c in tuner.configs if describe(c) == config] or tuner.configs
+            tuner.cache.clear()
 '''
 
 
