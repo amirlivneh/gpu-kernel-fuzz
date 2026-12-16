@@ -174,6 +174,23 @@ def test_scalar_comparison_combines_with_a_vector_mask():
     torch.testing.assert_close(y, torch.tensor([0.0, 0, 0, 0, 0, -1, -1, -1]))
 
 
+# A builtin bound to a module-level name of its own, as fla does with
+# `gather = tl.gather`.
+maximum = tl.maximum
+
+
+@triton.jit
+def _builtin_alias_kernel(x_ptr, y_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    tl.store(y_ptr + offs, maximum(tl.load(x_ptr + offs), 0.0))
+
+
+def test_builtin_bound_to_a_module_name():
+    x, y = torch.tensor([-1.0, 2.0, -3.0, 4.0]), torch.zeros(4)
+    _builtin_alias_kernel[(1,)](x, y, 4)
+    torch.testing.assert_close(y, torch.tensor([0.0, 2.0, 0.0, 4.0]))
+
+
 @triton.autotune(
     configs=[triton.Config({"BLOCK": b}) for b in (16, 32, 64, 128)],
     key=["N"],

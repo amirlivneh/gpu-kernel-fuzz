@@ -17,8 +17,9 @@ casts also overflow 448 into 256 and turn NaN into 384. Without a GPU,
 `range` loop variables are Python ints rather than int32 scalars (so
 `i.to(tl.int64)` fails), a comparison is typed like its left operand rather
 than int1 (so `mask=m & (i < T)` with an int64 scalar fails with "mask has
-unsupported dtype"), and `@triton.autotune` benchmarks every config through
-the interpreter.
+unsupported dtype"), builtins a module binds to a name of its own (fla's
+`gather = tl.gather`) raise "Did you forget to add @triton.jit ?", and
+`@triton.autotune` benchmarks every config through the interpreter.
 `gpu_kernel_fuzz/interpreter_compat.py` patches these in the fuzzer's process
 before a project is loaded: casts go through PyTorch with the GPU's rounding
 and saturation, a CPU driver answers target and device-property queries, and

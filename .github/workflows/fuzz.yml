@@ -50,7 +50,7 @@ jobs:
       # Nth target), so up to 18 jobs fuzz at once: the Free plan runs 20
       # jobs at a time, which leaves room for ci and the jobs below. Each job
       # fuzzes up to 4 targets at once, one per runner core. Shard counts
-      # follow the CPU target counts (fla 57, liger 41, unsloth 21, vllm 9,
+      # follow the CPU target counts (fla 132, liger 41, unsloth 21, vllm 9,
       # sglang 8, torchao 8, gemlite 5, flaggems 0). A job with more targets
       # than cores runs them in rounds, each with a share of the time.
       matrix:
@@ -59,19 +59,19 @@ jobs:
           - {project: liger-kernel, shard: 1, shards: 4}
           - {project: liger-kernel, shard: 2, shards: 4}
           - {project: liger-kernel, shard: 3, shards: 4}
-          - {project: flash-linear-attention, shard: 0, shards: 5}
-          - {project: flash-linear-attention, shard: 1, shards: 5}
-          - {project: flash-linear-attention, shard: 2, shards: 5}
-          - {project: flash-linear-attention, shard: 3, shards: 5}
-          - {project: flash-linear-attention, shard: 4, shards: 5}
-          - {project: unsloth, shard: 0, shards: 3}
-          - {project: unsloth, shard: 1, shards: 3}
-          - {project: unsloth, shard: 2, shards: 3}
+          - {project: flash-linear-attention, shard: 0, shards: 7}
+          - {project: flash-linear-attention, shard: 1, shards: 7}
+          - {project: flash-linear-attention, shard: 2, shards: 7}
+          - {project: flash-linear-attention, shard: 3, shards: 7}
+          - {project: flash-linear-attention, shard: 4, shards: 7}
+          - {project: flash-linear-attention, shard: 5, shards: 7}
+          - {project: flash-linear-attention, shard: 6, shards: 7}
+          - {project: unsloth, shard: 0, shards: 2}
+          - {project: unsloth, shard: 1, shards: 2}
           - {project: flaggems, shard: 0, shards: 1}
           - {project: vllm, shard: 0, shards: 1}
           - {project: sglang, shard: 0, shards: 1}
-          - {project: torchao, shard: 0, shards: 2}
-          - {project: torchao, shard: 1, shards: 2}
+          - {project: torchao, shard: 0, shards: 1}
           - {project: gemlite, shard: 0, shards: 1}
     steps:
       - uses: actions/checkout@v4

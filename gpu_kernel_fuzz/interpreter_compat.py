@@ -40,7 +40,10 @@ More gaps, patched the same way:
    ``tl.fma`` and ``tl.atomic_add`` on bf16 operate on the raw uint16 bits,
    and an fp16 ``tl.atomic_add`` whose sum overflows raises OverflowError
    instead of storing inf (patched with the other bf16 fixes below).
-6. ``@triton.autotune`` benchmarks every config through the interpreter, which
+6. builtins a module binds to a name of its own (fla's ``gather =
+   tl.gather``) are not swapped for the interpreter's versions, and raise
+   "Did you forget to add @triton.jit ?" (_patch_builtin_aliases).
+7. ``@triton.autotune`` benchmarks every config through the interpreter, which
    takes minutes per new shape for kernels with dozens of configs.
 
 ``install()`` converts float8 with PyTorch as the GPU does, makes ``tl.range`` yield int32
@@ -545,6 +548,34 @@ def _patch_builtin_range() -> None:
     rewriter._compile_and_exec = _compile_and_exec
 
 
+def _patch_builtin_aliases() -> None:
+    """Patch builtins that a kernel's module binds to a name of its own.
+
+    The interpreter swaps in its own versions of ``tl.*`` builtins while a
+    kernel runs, but only as attributes of ``triton.language``. A module that
+    aliases one (fla's ``gather = tl.gather``) keeps the original, which
+    raises "Did you forget to add @triton.jit ?" when the kernel calls it.
+    Module-level names bound to a builtin are patched the same way.
+    """
+    import sys
+
+    import triton.language as tl
+    from triton.runtime import interpreter
+
+    original = interpreter._patch_lang
+
+    def patch_lang(fn):
+        scope = original(fn)
+        module = sys.modules.get(getattr(fn, "__module__", None) or "")
+        if module is not None and getattr(module, "__dict__", None) is fn.__globals__:
+            for name, member in list(fn.__globals__.items()):
+                if not name.startswith("__") and tl.core.is_builtin(member):
+                    interpreter._patch_attr(module, name, member, interpreter.interpreter_builder, scope)
+        return scope
+
+    interpreter._patch_lang = patch_lang
+
+
 def _patch_comparison_dtype() -> None:
     """Give comparison results the int1 type.
 
@@ -704,6 +735,7 @@ def install() -> bool:
         _patch_range()
         _patch_builtin_range()
         _patch_comparison_dtype()
+        _patch_builtin_aliases()
         _patch_driver()
         _patch_autotune()
         _patch_nested_calls()
