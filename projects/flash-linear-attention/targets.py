@@ -209,6 +209,8 @@ SEQ_VALUES = ("normal", "small", "constant", "zeros", "peaked", "ties")
 # (like gsa), and the log-linear and DPLR chunked backward passes overflow
 # float16 on them (bfloat16 and float32 pass).
 PEAK_FREE_VALUES = ("normal", "small", "constant", "zeros", "ties")
+# Parallax gradients also cancel exactly on "constant" inputs (as for simple GLA).
+PARALLAX_VALUES = ("normal", "small", "zeros", "ties")
 # Delta-rule ops subtract what the state already holds for a key. With
 # "constant" values every step has the same key, the update cancels to
 # rounding noise, and half-precision gradients are noise as well.
@@ -2288,8 +2290,9 @@ def log_linear_attn_ref(q, k, v, g, level_scales, scale, varlen, split_seed):
 TTT_DIMS = {k: v for k, v in SEQ_DIMS.items() if k != "V"}
 # "peaked" keys give inner-model values in the thousands, and the kernels
 # store intermediates in the input dtype; that overflows float16 (NaN output)
-# while the reference stays finite. bfloat16 and float32 pass.
-TTT_VALUES = ("normal", "small", "constant", "zeros", "ties")
+# while the reference stays finite. bfloat16 and float32 pass. "constant"
+# inputs make the eta gradient cancel exactly, which float16 cannot resolve.
+TTT_VALUES = ("normal", "small", "zeros", "ties")
 _ttt_params = Params(
     chunk_size=(16, 32, 64),
     scale=(None, 0.5),
@@ -2726,7 +2729,12 @@ TARGETS = [
         values=ISO_VALUES, backward=False,
     ),
     _seq_target("iso-kdn-gain", iso_kdn_gain_kernel, iso_kdn_gain_ref, _iso_gain_inputs, _iso_gain_params),
-    _delta_target("gka-chunk", gka_chunk, gka_ref, _gka_inputs, _gka_params, atol_scale=_gka_atol_scale),
+    # The GKA solve is ill-conditioned (see _gka_atol_scale); its float32
+    # gradients get the same 5e-3 margin as MesaNet's.
+    _delta_target(
+        "gka-chunk", gka_chunk, gka_ref, _gka_inputs, _gka_params, atol_scale=_gka_atol_scale,
+        grad_tolerances=MESA_GRAD_TOLERANCES,
+    ),
     _delta_target(
         "gka-fused-recurrent", gka_fused_recurrent, gka_ref, _gka_inputs, _gka_params, atol_scale=_gka_atol_scale,
         backward=False,
@@ -2739,11 +2747,17 @@ TARGETS = [
         "mesa-net-decoding", mesa_net_decoding, mesa_net_decoding_ref, _mesa_step_inputs, _mesa_step_params,
         dims=MESA_STEP_DIMS, backward=False, values=MESA_VALUES,
     ),
-    _seq_target("path-attn-parallel", path_attn_parallel, path_attn_ref, _path_inputs, _path_params, dims=PATH_DIMS),
+    # parallel_path_attn casts w and the Householder products to float16 on
+    # purpose, so float32 inputs get float16 accuracy.
+    _seq_target(
+        "path-attn-parallel", path_attn_parallel, path_attn_ref, _path_inputs, _path_params, dims=PATH_DIMS,
+        tolerances={**SEQ_TOLERANCES, torch.float32: SEQ_TOLERANCES[torch.float16]},
+        grad_tolerances={**SEQ_GRAD_TOLERANCES, torch.float32: SEQ_GRAD_TOLERANCES[torch.float16]},
+    ),
     # parallel_parallax takes only half-precision inputs.
     _seq_target(
         "parallax-parallel", parallax_parallel, parallax_ref, _parallax_inputs, _parallax_params, dims=PARALLAX_DIMS,
-        dtypes=[torch.float16, torch.bfloat16], values=PEAK_FREE_VALUES,
+        dtypes=[torch.float16, torch.bfloat16], values=PARALLAX_VALUES,
     ),
     _seq_target("nsa-parallel", nsa_parallel, nsa_ref, _nsa_inputs, _nsa_params, dims=NSA_DIMS),
     _seq_target("wall-attn-parallel", wall_attn_parallel, wall_attn_ref, _wall_inputs, _wall_params, dims=GQA_DIMS),
