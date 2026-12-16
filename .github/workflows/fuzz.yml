@@ -161,12 +161,22 @@ jobs:
       # the "Last seen" line of its open issue instead of opening a new one; a
       # finding whose issue was closed as completed reopens it. Issues are only
       # ever filed in this repository, never upstream.
+      #
+      # A scheduled run fuzzes for hours with the code it started from. A fix
+      # to the oracle or a target that lands on main meanwhile would make its
+      # findings stale, and filing them would reopen the issues closed for that
+      # fix. So the step moves to the latest main (out/ and corpus/ are not
+      # tracked, so they stay) and re-checks every finding before filing it.
       - name: Open issues for findings
         if: always() && hashFiles(format('out/{0}/findings.json', matrix.project)) != ''
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          git fetch --depth=1 origin "${{ github.event.repository.default_branch }}"
+          git checkout --force FETCH_HEAD
+          pip install -e . --no-deps
           gpu-kernel-fuzz file-issues out/${{ matrix.project }}/findings.json \
+            --recheck projects/${{ matrix.project }} \
             --repo "${{ github.repository }}" \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 

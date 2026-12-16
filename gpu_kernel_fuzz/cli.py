@@ -69,7 +69,9 @@ def cmd_show(args) -> int:
 def cmd_file_issues(args) -> int:
     from .issues import main_file_issues
 
-    return main_file_issues(args.findings, args.repo, args.run_url, args.dry_run)
+    if args.recheck:
+        _prepare(_pick_device(args.device))
+    return main_file_issues(args.findings, args.repo, args.run_url, args.dry_run, args.recheck)
 
 
 def cmd_prioritize_issues(args) -> int:
@@ -299,6 +301,13 @@ def main(argv=None) -> int:
     p_issues.add_argument("--repo", required=True, help="owner/name of the repository to file in (this repo, never upstream)")
     p_issues.add_argument("--run-url", default="", help="link to the CI run, shown in the issue")
     p_issues.add_argument("--dry-run", action="store_true", help="print what would be done; change nothing")
+    p_issues.add_argument(
+        "--recheck",
+        default="",
+        metavar="PROJECT",
+        help="project directory: re-run each finding with the current code first and drop the ones that pass",
+    )
+    p_issues.add_argument("--device", default="auto", help="device for --recheck: auto (default), cuda or cpu")
     p_issues.set_defaults(func=cmd_file_issues)
 
     p_prio = sub.add_parser("prioritize-issues", help="add a priority label to finding issues that have none")

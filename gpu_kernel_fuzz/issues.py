@@ -615,9 +615,55 @@ def _api_from_env(repo: str, dry_run: bool) -> Api:
     return github_api(repo, token, os.environ.get("GITHUB_API_URL", "https://api.github.com"))
 
 
-def main_file_issues(findings_path: str, repo: str, run_url: str, dry_run: bool) -> int:
+def recheck_findings(report: dict, project_dir: str, device: str = "cpu", log=print) -> list[str]:
+    """Drop findings that the current checkout's oracle and targets pass.
+
+    A long fuzz run checks cases with the code it started from. When a fix
+    to the oracle or a target lands on main during the run, its findings can
+    be stale: filing them reopens issues closed for that fix. Run from the
+    latest main, this re-checks each finding's case and keeps only the ones
+    that still fail. Returns the signatures dropped.
+    """
+    from .case import Case
+    from .oracle import check
+    from .project import load_project
+
+    project = load_project(project_dir)
+    targets = {t.name: t for t in project.targets}
+    dropped: list[str] = []
+    for entry in report.get("targets", []):
+        kept = []
+        for f in entry.get("findings", []):
+            sig = signature(report["project"], f)
+            if str(f.get("kind", "")).startswith("sanitizer"):
+                kept.append(f)  # found by compute-sanitizer on a GPU; not re-run here
+                continue
+            case = Case(**f["case"])
+            target = targets.get(case.target)
+            if target is None or case.values not in target.values or case.torch_dtype not in target.dtypes:
+                dropped.append(sig)
+                log(f"drop: {sig}: the current target no longer runs this case")
+                continue
+            try:
+                verdict = check(target, case, device)
+            except Exception as exc:  # noqa: BLE001
+                log(f"keep: {sig}: recheck raised {exc!r}")
+                kept.append(f)
+                continue
+            if verdict.ok:
+                dropped.append(sig)
+                log(f"drop: {sig}: passes with the current oracle ({verdict.kind})")
+            else:
+                kept.append(f)
+        entry["findings"] = kept
+    return dropped
+
+
+def main_file_issues(findings_path: str, repo: str, run_url: str, dry_run: bool, recheck: str = "") -> int:
     with open(findings_path) as fh:
         report = json.load(fh)
+    if recheck:
+        recheck_findings(report, recheck)
     file_issues(report, _api_from_env(repo, dry_run), run_url=run_url, dry_run=dry_run)
     return 0
 

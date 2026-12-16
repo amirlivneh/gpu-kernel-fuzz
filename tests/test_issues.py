@@ -183,3 +183,21 @@ def test_small_numeric_error_is_lowered():
     assert priority("numeric", "contiguous", small=True)[0] == "medium"
     assert priority("numeric", "padded", small=True)[0] == "low"
     assert priority("nan_mismatch", "contiguous", small=True)[0] == "high"
+
+
+def test_recheck_drops_findings_the_current_code_passes():
+    """A finding from a run that started before a fix is not filed again."""
+    from pathlib import Path
+
+    from gpu_kernel_fuzz.issues import recheck_findings
+
+    project = str(Path(__file__).resolve().parents[1] / "projects" / "example-softmax")
+    report = _report()
+    stale = report["targets"][0]["findings"][0]  # the correct softmax passes this case
+    real = copy.deepcopy(stale)
+    real["target"] = real["case"]["target"] = "softmax_stride_bug"  # still wrong on padded rows
+    real["case"]["dims"] = {"M": 4, "N": 3}
+    report["targets"][0]["findings"].append(real)
+    dropped = recheck_findings(report, project, log=lambda *_: None)
+    assert dropped == ["demo|softmax|numeric|padded"]
+    assert [f["target"] for f in report["targets"][0]["findings"]] == ["softmax_stride_bug"]
