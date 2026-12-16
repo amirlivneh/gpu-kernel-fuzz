@@ -154,6 +154,10 @@ SEQ_VALUES = ("normal", "small", "constant", "zeros", "peaked", "ties")
 # rounding step flips the winner.
 SLOT_VALUES = ("normal", "small", "constant", "zeros", "ties")
 DELTA_VALUES = ("normal", "small", "zeros", "peaked", "ties")
+# Simple GLA computes the gate gradient as the difference of q.dq and k.dk
+# sums. With "constant" values q equals k, the exact gradient cancels to zero
+# and the kernel returns float rounding of two large sums.
+SGLA_VALUES = ("normal", "small", "zeros", "peaked", "ties")
 # Per dtype (atol, rtol); atol is relative to the largest element of each
 # output (atol_scale="output"). fla's tests allow 0.5% of the output's norm.
 SEQ_TOLERANCES = {torch.float32: (5e-4, 1e-3), torch.float16: (2e-2, 2e-2), torch.bfloat16: (6e-2, 5e-2)}
@@ -1113,12 +1117,12 @@ TARGETS = [
     _seq_target("gla-chunk", gla_chunk, gla_ref, _gla_inputs, _gla_params),
     _seq_target("gla-fused-recurrent", gla_fused_recurrent, gla_ref, _gla_inputs, _gla_recurrent_params),
     # g_gamma is a fixed decay: fla does not compute its gradient.
-    _seq_target("simple-gla-chunk", simple_gla_chunk, simple_gla_ref, _sgla_inputs, _sgla_chunk_params, grad_inputs=_SGLA_GRADS),
+    _seq_target("simple-gla-chunk", simple_gla_chunk, simple_gla_ref, _sgla_inputs, _sgla_chunk_params, grad_inputs=_SGLA_GRADS, values=SGLA_VALUES),
     _seq_target(
-        "simple-gla-fused-recurrent", simple_gla_fused_recurrent, simple_gla_ref, _sgla_inputs, _sgla_recurrent_params, grad_inputs=_SGLA_GRADS
+        "simple-gla-fused-recurrent", simple_gla_fused_recurrent, simple_gla_ref, _sgla_inputs, _sgla_recurrent_params, grad_inputs=_SGLA_GRADS, values=SGLA_VALUES
     ),
     _seq_target(
-        "simple-gla-fused-chunk", simple_gla_fused_chunk, simple_gla_ref, _sgla_inputs, _sgla_fused_chunk_params, grad_inputs=_SGLA_GRADS
+        "simple-gla-fused-chunk", simple_gla_fused_chunk, simple_gla_ref, _sgla_inputs, _sgla_fused_chunk_params, grad_inputs=_SGLA_GRADS, values=SGLA_VALUES
     ),
     _seq_target(
         "simple-gla-parallel",

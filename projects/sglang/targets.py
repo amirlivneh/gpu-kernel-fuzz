@@ -278,6 +278,10 @@ def moe_sum_reduce_ref(x, routed_scaling_factor):
 # reference.quant_units): a correct int8 kernel is within half a step, a
 # correct fp8 e4m3 kernel within half an fp8 ulp (relative 2^-4).
 INT8_TOL = {dt: (0.5 + 1e-3, 0.0) for dt in ATTN_DTYPES}
+# The Triton group kernel converts with .to(int8), which truncates toward zero.
+# That is deliberate upstream: it matches the CUDA kernels and the upstream
+# tests, so a code up to one step below the rounded one is accepted.
+INT8_TRUNCATING_TOL = {dt: (1.0 + 1e-3, 0.0) for dt in ATTN_DTYPES}
 FP8_TOL = {dt: (2.0**-9, 2.0**-4 + 1e-3) for dt in ATTN_DTYPES}
 FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
 
@@ -407,7 +411,7 @@ TARGETS = [
         [Tensor("x", ("M", "NG", "GS"))],
         {"M": ROWS, "NG": GROUPS, "GS": GROUP_SIZE},
         dtypes=ATTN_DTYPES,
-        tolerances=INT8_TOL,
+        tolerances=INT8_TRUNCATING_TOL,
         noncontiguous=False,  # asserts a contiguous input
         description="dynamic per-token-group int8 quantization",
     ),

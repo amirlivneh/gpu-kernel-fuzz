@@ -398,6 +398,10 @@ def fused_moe_gemm_ref(a, w, router_logits, top_k, mul_routed_weight, int8_weigh
 
 # --- int8 quantization and GEMMs --------------------------------------------------------
 INT8_TOL = {dt: (0.5 + 1e-3, 0.0) for dt in DTYPES}
+# The Triton group kernel converts with .to(int8), which truncates toward zero.
+# That is deliberate upstream: it matches the CUDA kernels and the upstream
+# tests, so a code up to one step below the rounded one is accepted.
+INT8_TRUNCATING_TOL = {dt: (1.0 + 1e-3, 0.0) for dt in DTYPES}
 
 
 def per_token_quant_int8(x):
@@ -605,7 +609,7 @@ TARGETS = [
         [Tensor("x", ("M", "NG", "GS"))],
         {"M": ROWS, "NG": GROUPS, "GS": GROUP_SIZE},
         dtypes=DTYPES,
-        tolerances=INT8_TOL,
+        tolerances=INT8_TRUNCATING_TOL,
         noncontiguous=False,  # asserts a contiguous input
         description="dynamic per-token-group int8 quantization",
     ),

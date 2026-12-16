@@ -77,11 +77,20 @@ def _bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
     return bool(same.all())
 
 
-def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float, atol_scale: Any = 1.0) -> Optional[Verdict]:
+def compare(
+    out: torch.Tensor,
+    ref: torch.Tensor,
+    atol: float,
+    rtol: float,
+    atol_scale: Any = 1.0,
+    slack: Optional[torch.Tensor] = None,
+) -> Optional[Verdict]:
     """Return a failing Verdict, or None if `out` matches `ref`.
 
     atol is multiplied by atol_scale, a float or a tensor broadcastable to
     `ref` (used for gradients, see _check_backward, and Target.atol_scale).
+    slack, a tensor shaped like `ref`, is added to the allowed error per
+    element (see input_rounding_spread).
     """
     if tuple(out.shape) != tuple(ref.shape):
         return Verdict(False, "shape", f"got shape {tuple(out.shape)}, expected {tuple(ref.shape)}")
@@ -100,13 +109,19 @@ def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float, atol
         # the largest finite value or to inf; accept either.
         fi = torch.finfo(out.dtype)
         threshold = fi.max + fi.max / (2 - fi.eps) * fi.eps / 2
-        slack = atol * atol_scale + rtol * exact.abs()
-        edge = torch.isfinite(exact) & (exact.abs() + slack >= threshold) & (exact.abs() - slack < threshold)
+        margin = atol * atol_scale + rtol * exact.abs()
+        edge = torch.isfinite(exact) & (exact.abs() + margin >= threshold) & (exact.abs() - margin < threshold)
         if edge.any():
             same_inf = torch.isinf(o) & (torch.sign(o) == torch.sign(exact))
-            close = torch.isfinite(o) & ((o - exact).abs() <= slack)
+            close = torch.isfinite(o) & ((o - exact).abs() <= margin)
             ok = edge & (same_inf | close)
             o = torch.where(ok, r, o)
+    if out.dtype.is_floating_point:
+        # Where the exact answer is NaN on finite inputs (such as a mean over
+        # zero elements), the result is undefined: any output is accepted.
+        undefined = torch.isnan(exact)
+        if undefined.any():
+            o = torch.where(undefined, r, o)
     nan_o, nan_r = torch.isnan(o), torch.isnan(r)
     inf_o, inf_r = torch.isinf(o), torch.isinf(r)
     if not torch.equal(nan_o, nan_r) or not torch.equal(inf_o, inf_r):
@@ -122,6 +137,12 @@ def compare(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float, atol
         atol_scale = atol_scale[finite]
     atol = atol * atol_scale
     allowed = atol + rtol * r.abs()[finite]
+    if out.dtype.is_floating_point:
+        # GPUs flush subnormal results to zero: a difference below the
+        # dtype's smallest normal number is not a finding.
+        allowed = allowed + float(torch.finfo(out.dtype).smallest_normal)
+    if slack is not None:
+        allowed = allowed + slack.detach().to("cpu", torch.float64).expand(exact.shape)[finite]
     bad = err > allowed
     if bad.any():
         n_bad = int(bad.sum())
@@ -148,6 +169,115 @@ def _max_finite(t: torch.Tensor) -> float:
     t = t.detach().to("cpu", torch.float64).abs()
     t = t[torch.isfinite(t)]
     return float(t.max()) if t.numel() else 0.0
+
+
+# --- Input rounding -----------------------------------------------------------
+# A kernel computes from inputs, and usually intermediates, held in the case
+# dtype. Where the exact answer is ill-conditioned (terms that cancel, values
+# near zero, constant rows under a normalization) any correct implementation
+# can be off by about as much as the exact answer moves when the inputs move
+# by one rounding step. A numeric failure is accepted when its error is
+# within INPUT_ROUNDING_FACTOR times that movement, measured per element over
+# INPUT_ROUNDING_SAMPLES random perturbations of every floating input.
+INPUT_ROUNDING_SAMPLES = 4
+INPUT_ROUNDING_FACTOR = 4.0
+_PERTURB_SEED_OFFSET = 0x52D7
+
+
+def _perturb(t: torch.Tensor, eps: float, gen: torch.Generator) -> torch.Tensor:
+    """t (float64) with every element moved by up to eps relative, at random."""
+    t = t.detach()
+    u = torch.rand(t.shape, generator=gen, dtype=torch.float64) * 2 - 1
+    return t * (1 + eps * u)
+
+
+def _perturbed_inputs(inputs: dict, eps: float, gen: torch.Generator) -> dict:
+    return {
+        k: _perturb(v, eps, gen) if isinstance(v, torch.Tensor) and v.dtype.is_floating_point else v
+        for k, v in inputs.items()
+    }
+
+
+def _accumulate_spread(spreads: list, i: int, moved: torch.Tensor, exact: torch.Tensor) -> None:
+    d = (moved.detach().to("cpu", torch.float64) - exact.detach().to("cpu", torch.float64)).abs()
+    d = torch.where(torch.isfinite(d), d, torch.zeros_like(d))
+    spreads[i] = d if spreads[i] is None else torch.maximum(spreads[i], d)
+
+
+def _rounding_eps(case: Case) -> Optional[float]:
+    dtype = case.torch_dtype
+    return float(torch.finfo(dtype).eps) if dtype.is_floating_point else None
+
+
+def same_dtype_forward_errors(target: Target, case: Case, refs) -> list[Optional[float]]:
+    """Max abs error, per output, of the reference evaluated in the case dtype on CPU."""
+    try:
+        outs = _as_tuple(target.reference(**build_inputs(target, case, "cpu"), **case.params))
+    except Exception:  # noqa: BLE001
+        return [None] * len(refs)
+    errs: list[Optional[float]] = []
+    for i, r in enumerate(refs):
+        o = outs[i] if i < len(outs) else None
+        if o is None or not o.dtype.is_floating_point or o.shape != r.shape or o.dtype == torch.float64:
+            errs.append(None)
+            continue
+        d = (o.detach().to(torch.float64) - r.detach().to("cpu", torch.float64)).abs()
+        d = d[torch.isfinite(d)]
+        errs.append(float(d.max()) if d.numel() else None)
+    return errs
+
+
+def forward_rounding_spread(target: Target, case: Case, ref_inputs: dict, refs) -> Optional[list]:
+    """Per output, INPUT_ROUNDING_FACTOR times how far the exact answer moves
+    per element when the inputs move by one rounding step of the case dtype.
+    None when the reference cannot be re-run."""
+    eps = _rounding_eps(case)
+    if eps is None:
+        return None
+    gen = torch.Generator().manual_seed(case.seed + _PERTURB_SEED_OFFSET)
+    spreads: list = [None] * len(refs)
+    try:
+        for _ in range(INPUT_ROUNDING_SAMPLES):
+            moved = _as_tuple(target.reference(**_perturbed_inputs(ref_inputs, eps, gen), **case.params))
+            if len(moved) != len(refs):
+                return None
+            for i, (m, r) in enumerate(zip(moved, refs)):
+                if m.dtype.is_floating_point and r.dtype.is_floating_point and m.shape == r.shape:
+                    _accumulate_spread(spreads, i, m, r)
+    except Exception:  # noqa: BLE001
+        return None
+    return [None if s is None else INPUT_ROUNDING_FACTOR * s for s in spreads]
+
+
+def backward_rounding_spread(target: Target, case: Case, names, ref_inputs: dict, upstream, ref_grads) -> Optional[list]:
+    """forward_rounding_spread for the input gradients: inputs and upstream
+    gradients both move by one rounding step."""
+    eps = _rounding_eps(case)
+    if eps is None:
+        return None
+    gen = torch.Generator().manual_seed(case.seed + _PERTURB_SEED_OFFSET)
+    spreads: list = [None] * len(names)
+    try:
+        for _ in range(INPUT_ROUNDING_SAMPLES):
+            moved_inputs = _perturbed_inputs(ref_inputs, eps, gen)
+            leaves = {k: (v.requires_grad_(True) if k in names else v) for k, v in moved_inputs.items()}
+            with torch.enable_grad():
+                outs = _as_tuple(target.reference(**leaves, **case.params))
+                pairs = [(o, _perturb(g.to("cpu", torch.float64), eps, gen)) for o, g in zip(outs, upstream) if g is not None]
+                grads = torch.autograd.grad(
+                    [o for o, _ in pairs], [leaves[n] for n in names], [g for _, g in pairs], allow_unused=True
+                )
+            for i, (g, r) in enumerate(zip(grads, ref_grads)):
+                _accumulate_spread(spreads, i, torch.zeros_like(r) if g is None else g, r)
+    except Exception:  # noqa: BLE001
+        return None
+    return [None if s is None else INPUT_ROUNDING_FACTOR * s for s in spreads]
+
+
+def _rounding_note(slack: Optional[torch.Tensor]) -> str:
+    if slack is None:
+        return ""
+    return f"; rounding the inputs moves the exact answer by at most {float(slack.max()) / INPUT_ROUNDING_FACTOR:.3g}"
 
 
 def check(target: Target, case: Case, device: str, tracer=None) -> Verdict:
@@ -217,6 +347,8 @@ def _check(target: Target, case: Case, device: str, tracer, violations: list) ->
         scales = [_max_finite(r) for r in refs]
     elif target.atol_scale is not None:
         scales = target.atol_scale(**ref_inputs, **case.params)
+    spreads: Optional[list] = None
+    same_dtype_errs: Optional[list] = None
     for i, (out, ref) in enumerate(zip(outs, refs)):
         scale = scales[i] if isinstance(scales, (tuple, list)) else scales
         # An output stored in a lower precision than the case dtype (a
@@ -229,6 +361,19 @@ def _check(target: Target, case: Case, device: str, tracer, violations: list) ->
             fi = torch.finfo(out.dtype)
             scale = max(scale, 8 * fi.smallest_normal * fi.eps / max(atol, o_atol))
         failure = compare(out, ref, max(atol, o_atol), max(rtol, o_rtol), atol_scale=scale)
+        if failure and failure.kind == "numeric":
+            if same_dtype_errs is None:
+                same_dtype_errs = same_dtype_forward_errors(target, case, refs)
+            limit = same_dtype_errs[i]
+            if limit is not None and failure.stats["max_abs_err"] <= SAME_DTYPE_ERROR_FACTOR * limit:
+                continue
+        if failure and failure.kind == "numeric":
+            if spreads is None:
+                spreads = forward_rounding_spread(target, case, ref_inputs, refs) or [None] * len(refs)
+            if spreads[i] is not None:
+                failure = compare(out, ref, max(atol, o_atol), max(rtol, o_rtol), atol_scale=scale, slack=spreads[i])
+                if failure:
+                    failure.detail += _rounding_note(spreads[i])
         if failure:
             if len(outs) > 1:
                 failure.detail = f"output {i}: {failure.detail}"
@@ -300,9 +445,12 @@ def _forward_backward(fn, inputs, params, names, case: Case, device: str):
     return grads, upstream
 
 
-# A gradient passes if its max error is at most this many times the max error
-# of PyTorch's own autograd through the reference in the case dtype.
-SAME_DTYPE_ERROR_FACTOR = 2.0
+# A result passes if its max error is at most this many times the max error
+# of the reference (or PyTorch's own autograd through it) evaluated in the
+# case dtype on CPU. A kernel that sums in another order or keeps another
+# intermediate in that dtype is routinely a few times worse than eager
+# PyTorch without being wrong.
+SAME_DTYPE_ERROR_FACTOR = 4.0
 
 
 def _same_dtype_reference_errors(target: Target, case: Case, names, upstream, ref_grads) -> list[Optional[float]]:
@@ -403,6 +551,7 @@ def _check_backward(target: Target, case: Case, device: str, tracer, violations:
     # magnitude of the upstream grad and of the expected gradient.
     upstream_scale = max([_max_finite(g) for g in upstream if g is not None] + [0.0])
     same_dtype_errs = None
+    grad_spreads: Optional[list] = None
     for i, (name, got, want) in enumerate(zip(names, grads, ref_grads)):
         scale = max(1.0, upstream_scale, _max_finite(want))
         failure = compare(got, want, atol, rtol, atol_scale=scale)
@@ -416,6 +565,14 @@ def _check_backward(target: Target, case: Case, device: str, tracer, violations:
             limit = same_dtype_errs[i]
             if limit is not None and failure.stats["max_abs_err"] <= SAME_DTYPE_ERROR_FACTOR * limit:
                 continue
+            if grad_spreads is None:
+                grad_spreads = backward_rounding_spread(target, case, names, ref_inputs, upstream, ref_grads) or [None] * len(names)
+            if grad_spreads[i] is not None:
+                rechecked = compare(got, want, atol, rtol, atol_scale=scale, slack=grad_spreads[i])
+                if rechecked is None:
+                    continue
+                failure = rechecked
+                failure.detail += _rounding_note(grad_spreads[i])
             if limit is not None:
                 failure.detail += f"; PyTorch in {case.dtype} is off by at most {limit:.3g}"
         if failure:

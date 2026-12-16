@@ -58,8 +58,41 @@ def test_compare_flags_nan_and_numeric_mismatches():
     ref = torch.tensor([1.0, 2.0, float("nan")], dtype=torch.float64)
     assert compare(ref.clone(), ref, 1e-6, 1e-6) is None
     assert compare(torch.tensor([1.0, 2.1, float("nan")]), ref, 1e-6, 1e-6).kind == "numeric"
-    assert compare(torch.tensor([1.0, 2.0, 3.0]), ref, 1e-6, 1e-6).kind == "nan_mismatch"
+    # Inputs are finite, so a NaN exact answer is undefined: any output passes.
+    assert compare(torch.tensor([1.0, 2.0, 3.0]), ref, 1e-6, 1e-6) is None
+    assert compare(torch.tensor([1.0, float("nan"), 3.0]), ref, 1e-6, 1e-6).kind == "nan_mismatch"
     assert compare(torch.tensor([1.0, 2.0]), ref, 1e-6, 1e-6).kind == "shape"
+
+
+def test_compare_slack_and_flushed_subnormals():
+    ref = torch.tensor([1.0, 0.0], dtype=torch.float64)
+    out = torch.tensor([1.0, 1e-3])
+    assert compare(out, ref, 1e-6, 1e-6).kind == "numeric"
+    assert compare(out, ref, 1e-6, 1e-6, slack=torch.tensor([0.0, 2e-3], dtype=torch.float64)) is None
+    # A subnormal exact answer returned as zero (flushed, as on a GPU) passes.
+    tiny = torch.tensor([3e-39], dtype=torch.float64)
+    assert compare(torch.zeros(1), tiny, 0.0, 0.0) is None
+
+
+def test_cancelling_output_is_judged_against_input_rounding():
+    """x - y for nearly equal x, y: the exact answer is tiny next to the
+    inputs, so an error of one input rounding step is not a finding; the
+    same error on a well-conditioned answer still is."""
+    from gpu_kernel_fuzz.oracle import forward_rounding_spread
+    from gpu_kernel_fuzz.spec import Target, Tensor
+
+    target = Target("sub", lambda x, y: x - y, lambda x, y: x - y, [Tensor("x", ("N",)), Tensor("y", ("N",))], {})
+    case = Case(target="sub", dims={"N": 1}, dtype="float32", values="normal", layout="contiguous", seed=1)
+
+    def judged(x, y, got):
+        ref_inputs = {"x": torch.tensor([x], dtype=torch.float64), "y": torch.tensor([y], dtype=torch.float64)}
+        exact = ref_inputs["x"] - ref_inputs["y"]
+        (spread,) = forward_rounding_spread(target, case, ref_inputs, (exact,))
+        return compare(torch.tensor([got]), exact, 0.0, 1e-4, slack=spread)
+
+    # The exact answer is 2**-22; returning 0 is one input rounding step off.
+    assert judged(1.0, 1.0 - 2**-22, 0.0) is None
+    assert judged(1.0, 0.5, 0.5 + 1e-3).kind == "numeric"
 
 
 def test_corpus_is_saved_and_replayed(example, tmp_path):

@@ -211,6 +211,10 @@ def fuzz_target(
     for case, reason in corpus.cases():
         if case.target != target.name:
             continue
+        if case.values not in target.values or case.torch_dtype not in target.dtypes:
+            # The target no longer draws these values or this dtype (they
+            # were dropped as a source of noise); the case is out of scope.
+            continue
         result.corpus_replayed += 1
         began = time.monotonic()
         verdict = check(target, case, device, tracer)

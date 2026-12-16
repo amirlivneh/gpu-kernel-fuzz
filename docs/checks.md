@@ -83,7 +83,7 @@ and that two runs give bitwise-identical gradients.
 Gradients get their own tolerances (`grad_tolerances`, default
 `DEFAULT_GRAD_TOLERANCES`) with atol scaled by the largest upstream or
 expected gradient magnitude, because gradient elements are sums that cancel.
-A gradient that misses those bounds still passes if its error is at most 2x
+A gradient that misses those bounds still passes if its error is at most 4x
 that of PyTorch's own autograd through the reference in the case dtype:
 backward kernels inherit the rounding of the low-precision activations they
 save, and that is not a bug. Shrinking, the corpus and interpreter coverage
@@ -115,3 +115,33 @@ and `projects/gemlite/targets.py`):
 
 A result within tolerance of the dtype's overflow threshold may round to the
 largest finite value or to inf; either is accepted.
+
+## Rounding noise
+
+Before a numeric mismatch becomes a finding, the oracle asks whether a correct
+kernel could have produced it. Each rule below removed a class of issues that
+were rounding noise, not bugs:
+
+- **Same-dtype reference.** Forward outputs, like gradients, pass if their
+  max error is at most 4x (`SAME_DTYPE_ERROR_FACTOR`) that of the reference
+  evaluated in the case dtype on CPU. A kernel that sums in another order is
+  routinely a few times worse than eager PyTorch.
+- **Input rounding.** Where the exact answer is ill-conditioned (terms that
+  cancel to near zero, constant rows under a normalization), any correct
+  implementation can be off by as much as the exact answer moves when the
+  inputs move by one rounding step of the case dtype. The oracle re-runs the
+  float64 reference on 4 random perturbations of every floating input (and
+  upstream gradient) by up to one ulp, and allows 4x the largest move per
+  element (`INPUT_ROUNDING_SAMPLES`, `INPUT_ROUNDING_FACTOR`). A failure
+  that remains says how far the inputs' rounding moves the exact answer.
+- **Flushed subnormals.** Differences below the output dtype's smallest
+  normal number pass: GPUs flush subnormal results to zero.
+- **Undefined answers.** Inputs are finite, so a NaN exact answer (a mean
+  over zero elements, for example) is undefined, and any output passes.
+- **Declared behavior.** A target narrows its value classes or tolerances
+  where upstream behavior is deliberate or the comparison is meaningless:
+  fla simple GLA drops `constant` values (its gate gradient is a difference
+  of two equal sums), and vLLM/SGLang `per_token_group_quant_int8` accepts
+  one step of truncation, which matches their CUDA kernels. Corpus cases
+  whose values or dtype a target no longer declares are skipped on replay.
+
