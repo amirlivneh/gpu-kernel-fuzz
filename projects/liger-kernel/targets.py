@@ -433,9 +433,13 @@ def modulated_rms_norm(X, W, scale, shift, eps, offset, casting_mode, in_place, 
 
 
 def modulated_rms_norm_ref(X, W, scale, shift, eps, offset, casting_mode, in_place, use_weight, use_shift):
-    y = X * torch.rsqrt(X.pow(2).mean(-1, keepdim=True) + eps)
-    if use_weight:
-        y = y * (offset + W)
+    if casting_mode == "none" and X.dtype in (torch.float16, torch.bfloat16):
+        # Liger saves the inverse RMS in the input dtype here too; see _NoneModeRMSNorm.
+        y = _NoneModeRMSNorm.apply(X, W if use_weight else torch.ones_like(W), eps, offset if use_weight else 0.0)
+    else:
+        y = X * torch.rsqrt(X.pow(2).mean(-1, keepdim=True) + eps)
+        if use_weight:
+            y = y * (offset + W)
     y = y * (1.0 + scale[:, None, :])
     return y + shift[:, None, :] if use_shift else y
 
