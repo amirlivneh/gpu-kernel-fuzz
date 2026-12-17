@@ -98,6 +98,13 @@ def test_reopens_fixed_issue_but_not_wontfix():
     assert file_issues(_report(), gh, log=lambda *_: None)["reopened"]
     assert gh.issues[0]["state"] == "open" and len(gh.issues) == 1
 
+    # The reopened issue shows the case that failed now, not the one it was closed for.
+    gh.issues[0].update(state="closed", state_reason="completed")
+    report = _report("def456")
+    report["targets"][0]["findings"][0]["case"]["dims"] = {"M": 64, "N": 5}
+    file_issues(report, gh, run_url="https://ci/run/3", log=lambda *_: None)
+    assert "'M': 64" in gh.issues[0]["body"] and "Last seen: [run](https://ci/run/3)" in gh.issues[0]["body"]
+
     gh.issues[0].update(state="closed", state_reason="not_planned")
     assert file_issues(_report(), gh, log=lambda *_: None)["skipped"]
     assert gh.issues[0]["state"] == "closed" and len(gh.issues) == 1

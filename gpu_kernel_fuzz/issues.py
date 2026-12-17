@@ -584,13 +584,15 @@ def file_issues(report: dict, api: Api, run_url: str = "", dry_run: bool = False
         old_body = issue.get("body") or ""
         fmt = _FORMAT_RE.search(old_body)
         upgrade = not fmt or int(fmt.group(1)) < FORMAT_VERSION
-        if upgrade:
-            # Older layout: rewrite title and body, keeping when it was first seen.
+        # A closed issue's reproducer may no longer fail (the fix that closed
+        # it), so a reopen carries the case that failed now.
+        if upgrade or issue["state"] == "closed":
+            # Rewrite title and body, keeping when it was first seen.
             m = _FIRST_SEEN_RE.search(old_body)
             new_body = body(report, f, run_url, first_seen=m.group(1) if m else "")
         else:
             new_body = _LAST_SEEN_RE.sub(lambda mm: (mm.group(1) or "") + _last_seen(report, run_url), old_body, count=1)
-        new_title = title(project, f) if upgrade else issue.get("title")
+        new_title = title(project, f) if upgrade or issue["state"] == "closed" else issue.get("title")
         if issue["state"] == "closed":
             done["reopened"].append(sig)
             log(f"reopen: #{num} ({sig})")
