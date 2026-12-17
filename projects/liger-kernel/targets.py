@@ -648,7 +648,10 @@ TARGETS = [
         [Tensor("input", ("M", "V")), Tensor("target", ("M", "V"))],
         DIST,
         params=_jsd_params,
-        values=LOG_VALUES,
+        # Constant rows make every element round log(M) the same way, so one
+        # float32 step adds up over the vocabulary instead of averaging out
+        # (issue 79).
+        values=tuple(v for v in LOG_VALUES if v != "constant"),
         backward=True,
         grad_inputs=("input",),
     ),
