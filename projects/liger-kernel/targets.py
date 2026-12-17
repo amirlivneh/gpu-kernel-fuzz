@@ -80,7 +80,41 @@ def rms_norm(X, W, eps, offset, casting_mode, in_place):
     return _CopyGrad.apply(out) if in_place else out
 
 
+class _NoneModeRMSNorm(torch.autograd.Function):
+    """Liger's casting_mode="none" arithmetic, for the reference in fp16/bf16.
+
+    In that mode Liger computes and saves the inverse RMS in the input dtype,
+    and its backward forms rstd * m * (1 - rstd^2 * x^2 / n). When rows are
+    short (one column, issue 102) that difference cancels to one rounding
+    step of the saved rstd. PyTorch's own autograd rounds differently, so it
+    is no measure of what this mode can achieve. The oracle compares the
+    kernel's error with this reference's error in the case dtype; the exact
+    float64 reference is unchanged.
+    """
+
+    @staticmethod
+    def forward(ctx, X, W, eps, offset):
+        dt = X.dtype
+        mean_square = X.float().pow(2).mean(-1, keepdim=True).to(dt)
+        rstd = torch.rsqrt(mean_square + torch.tensor(eps, dtype=dt))
+        ctx.save_for_backward(X, W, rstd)
+        ctx.offset = offset
+        return X * rstd * (torch.tensor(offset, dtype=dt) + W)
+
+    @staticmethod
+    def backward(ctx, dY):
+        X, W, rstd = ctx.saved_tensors
+        Xf, r = X.float(), rstd.float()
+        m = dY.float() * (W.float() + ctx.offset)
+        c = -r.pow(3) * (m * Xf).mean(-1, keepdim=True)
+        dX = (r * m + c * Xf).to(X.dtype)
+        dW = (dY.float() * Xf * r).reshape(-1, X.shape[-1]).sum(0).to(W.dtype)
+        return dX, dW, None, None
+
+
 def rms_norm_ref(X, W, eps, offset, casting_mode, in_place):
+    if casting_mode == "none" and X.dtype in (torch.float16, torch.bfloat16):
+        return _NoneModeRMSNorm.apply(X, W, eps, offset)
     return X * torch.rsqrt(X.pow(2).mean(-1, keepdim=True) + eps) * (offset + W)
 
 
