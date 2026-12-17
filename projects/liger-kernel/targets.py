@@ -31,6 +31,7 @@ from liger_kernel.transformers.functional import (
 from liger_kernel.megatron import LigerMegatronSwiGLU
 
 from gpu_kernel_fuzz import Dim, Params, Seed, Target, Tensor
+from gpu_kernel_fuzz.spec import VALUE_DISTRIBUTIONS
 
 ROWS = Dim(min=1, max=64, hints=(1, 8, 16, 32, 64))
 HIDDEN = Dim(min=1, max=8192)
@@ -576,6 +577,11 @@ BHSD = {
 }
 QK_INPUTS = [Tensor("q", ("B", "S", "HQ", "D")), Tensor("k", ("B", "S", "HK", "D"))]
 
+# A constant row has zero variance, so one float32 step in the mean is
+# multiplied by rstd (about 1/sqrt(eps)): every implementation is that far off
+# (issues 2, 3, 20 and 21).
+LAYER_NORM_VALUES = tuple(v for v in VALUE_DISTRIBUTIONS if v != "constant")
+
 TARGETS = [
     Target(
         "rms_norm", rms_norm, rms_norm_ref, [Tensor("X", ROW_N), Tensor("W", ("N",))], DIMS, params=_rms_params, backward=True
@@ -587,6 +593,7 @@ TARGETS = [
         [Tensor("X", ROW_N), Tensor("W", ("N",)), Tensor("B", ("N",))],
         DIMS,
         params=_eps,
+        values=LAYER_NORM_VALUES,
         backward=True,
     ),
     Target("swiglu", swiglu, swiglu_ref, [Tensor("a", ROW_N), Tensor("b", ROW_N)], DIMS, backward=True),

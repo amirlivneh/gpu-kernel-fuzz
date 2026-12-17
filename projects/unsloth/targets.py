@@ -23,6 +23,7 @@ import torch
 import torch.nn.functional as F
 
 from gpu_kernel_fuzz import Dim, Params, Seed, Target, Tensor
+from gpu_kernel_fuzz.spec import VALUE_DISTRIBUTIONS
 
 
 def _import_kernels():
@@ -361,6 +362,11 @@ QKN = dict(BHSD, D=Dim(min=16, max=512, hints=(16, 64, 128, 256, 512)))
 # the same tolerances as Liger's.
 GATED = {"tolerances": {torch.float32: (1e-4, 1e-4)}, "backward": True}
 
+# A constant row has zero variance, so one float32 step in the mean is
+# multiplied by rstd (about 1/sqrt(eps)): every implementation is that far off
+# (issues 2, 3, 20 and 21).
+LAYER_NORM_VALUES = tuple(v for v in VALUE_DISTRIBUTIONS if v != "constant")
+
 TARGETS = [
     Target("rms_norm", rms_norm, rms_norm_ref, [Tensor("X", ROW_N), Tensor("W", ("N",))], DIMS, params=_eps, backward=True),
     Target(
@@ -379,6 +385,7 @@ TARGETS = [
         [Tensor("X", ROW_N), Tensor("W", ("N",)), Tensor("B", ("N",))],
         DIMS,
         params=_eps,
+        values=LAYER_NORM_VALUES,
         backward=True,
     ),
     Target(
