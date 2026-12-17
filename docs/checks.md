@@ -140,8 +140,9 @@ were rounding noise, not bugs:
   over zero elements, for example) is undefined, and any output passes.
 - **Declared behavior.** A target narrows its value classes or tolerances
   where upstream behavior is deliberate or the comparison is meaningless:
-  fla simple GLA drops `constant` values (its gate gradient is a difference
-  of two equal sums), Liger and Unsloth layer_norm drop them (zero variance
+  fla simple GLA drops `constant` and `peaked` values (its gate gradient is
+  a difference of two equal sums), fla attn-parallel drops `peaked` (a
+  saturated softmax), Liger and Unsloth layer_norm drop them (zero variance
   multiplies one rounding step of the mean by about 1/sqrt(eps)), and vLLM/SGLang `per_token_group_quant_int8` accepts
   one step of truncation, which matches their CUDA kernels. Corpus cases
   whose values or dtype a target no longer declares are skipped on replay.

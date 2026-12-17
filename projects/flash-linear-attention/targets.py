@@ -221,8 +221,10 @@ SLOT_VALUES = ("normal", "small", "constant", "zeros", "ties")
 DELTA_VALUES = ("normal", "small", "zeros", "peaked", "ties")
 # Simple GLA computes the gate gradient as the difference of q.dq and k.dk
 # sums. With "constant" values q equals k, the exact gradient cancels to zero
-# and the kernel returns float rounding of two large sums.
-SGLA_VALUES = ("normal", "small", "zeros", "peaked", "ties")
+# and the kernel returns float rounding of two large sums. "peaked" values
+# (100x elements in k) make those sums large enough that fp16 rounding of dk
+# alone leaves a gradient of several units where the exact one is 0 (issue 114).
+SGLA_VALUES = ("normal", "small", "zeros", "ties")
 # Per dtype (atol, rtol); atol is relative to the largest element of each
 # output (atol_scale="output"). fla's tests allow 0.5% of the output's norm.
 SEQ_TOLERANCES = {torch.float32: (5e-4, 1e-3), torch.float16: (2e-2, 2e-2), torch.bfloat16: (6e-2, 5e-2)}
@@ -2667,7 +2669,12 @@ TARGETS = [
         "gated-oja-rule2-fused-recurrent", gated_oja_rule2_fused_recurrent, gated_oja_rule2_ref, _oja2_inputs, _oja2_params,
         backward=False,
     ),
-    _seq_target("attn-parallel", attn_parallel, attn_parallel_ref, _attn_inputs, _attn_params),
+    # "peaked" q and k (100x elements) give scores near 1e4 or more, a fully
+    # saturated softmax that fp16 cannot follow (issue 116).
+    _seq_target(
+        "attn-parallel", attn_parallel, attn_parallel_ref, _attn_inputs, _attn_params,
+        values=tuple(v for v in SEQ_VALUES if v != "peaked"),
+    ),
     _seq_target(
         "stickbreaking-attn-parallel", stickbreaking_attn_parallel, stickbreaking_attn_ref, _stickbreaking_inputs,
         _stickbreaking_params,
