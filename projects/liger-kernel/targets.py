@@ -47,6 +47,56 @@ SOFTMAX_COLS = Dim(min=1, max=262144, hints=(16, 64, 256, 1024, 4096, 8192, 6553
 _eps = Params(eps=(1e-6, 1e-5))
 
 
+# --- GPU SM count on CPU -------------------------------------------------------
+# Liger's norm backwards split the rows over one program per SM and sum the
+# per-program weight gradients afterwards. Off-GPU they use sm_count = 1, so
+# the interpreter only ever ran one program doing every row: the row split,
+# programs with no rows and cross-program races never ran. dyt's backward has
+# no SM count off-GPU at all. num_sms re-creates these host functions with
+# the count a GPU with that many SMs would use (132 = H100); None keeps
+# Liger's own choice.
+NUM_SMS = (None, 2, 3, 4, 7, 132)
+# dyt's backward cannot run off-GPU without a count, so its default is 1.
+DYT_NUM_SMS = (1, 2, 3, 4, 7, 132)
+
+_SM_COUNT_FUNCTIONS = (
+    ("liger_kernel.ops.rms_norm", "rms_norm_backward"),
+    ("liger_kernel.ops.layer_norm", "layer_norm_backward"),
+    ("liger_kernel.ops.poly_norm", "poly_norm_backward"),
+    ("liger_kernel.ops.fused_add_rms_norm", "fused_add_rms_norm_backward"),
+    ("liger_kernel.ops.modulated_rms_norm", "modulated_rms_norm_backward"),
+    ("liger_kernel.ops.dyt", "liger_dyt_bwd"),
+)
+
+
+def _set_num_sms(num_sms):
+    import importlib
+    import inspect
+    import re
+    import textwrap
+
+    for module_name, name in _SM_COUNT_FUNCTIONS:
+        module = importlib.import_module(module_name)
+        original = getattr(getattr(module, name), "_liger_original", getattr(module, name))
+        if num_sms is None:
+            setattr(module, name, original)
+            continue
+        lines, first = inspect.getsourcelines(original)
+        source = textwrap.dedent("".join(lines))
+        source, n = re.subn(r"^(\s*)sm_count = 1$", rf"\1sm_count = {num_sms}", source, flags=re.M)
+        if not n:
+            # dyt: take the NPU branch, with its core count set to num_sms.
+            source, n = re.subn(r"^(\s*)device = infer_device\(\)$", r'\1device = "npu"', source, flags=re.M)
+            source, m = re.subn(r"get_npu_core_count\(\)", str(num_sms), source)
+            n = min(n, m)
+        if not n:
+            raise RuntimeError(f"{module_name}.{name} no longer sets its SM count the way _set_num_sms expects")
+        # Keep the original line numbers, so coverage and tracebacks point at Liger's file.
+        code = compile("\n" * (first - 1) + source, inspect.getsourcefile(original), "exec")
+        exec(code, module.__dict__)
+        getattr(module, name)._liger_original = original
+
+
 class _CopyGrad(torch.autograd.Function):
     """Identity whose backward hands on a copy of the upstream gradient.
 
@@ -73,10 +123,12 @@ _rms_params = Params(
     offset=(0.0, 1.0),
     casting_mode=("llama", "gemma", "none"),
     in_place=(False, True),
+    num_sms=NUM_SMS,
 )
 
 
-def rms_norm(X, W, eps, offset, casting_mode, in_place):
+def rms_norm(X, W, eps, offset, casting_mode, in_place, num_sms=None):
+    _set_num_sms(num_sms)
     out = liger_rms_norm(X, W, eps, offset=offset, casting_mode=casting_mode, in_place=in_place)
     return _CopyGrad.apply(out) if in_place else out
 
@@ -113,18 +165,19 @@ class _NoneModeRMSNorm(torch.autograd.Function):
         return dX, dW, None, None
 
 
-def rms_norm_ref(X, W, eps, offset, casting_mode, in_place):
+def rms_norm_ref(X, W, eps, offset, casting_mode, in_place, num_sms=None):
     if casting_mode == "none" and X.dtype in (torch.float16, torch.bfloat16):
         return _NoneModeRMSNorm.apply(X, W, eps, offset)
     return X * torch.rsqrt(X.pow(2).mean(-1, keepdim=True) + eps) * (offset + W)
 
 
 # --- LayerNorm ---------------------------------------------------------------
-def layer_norm(X, W, B, eps):
+def layer_norm(X, W, B, eps, num_sms=None):
+    _set_num_sms(num_sms)
     return liger_layer_norm(X, W, B, eps)
 
 
-def layer_norm_ref(X, W, B, eps):
+def layer_norm_ref(X, W, B, eps, num_sms=None):
     return F.layer_norm(X, (X.shape[-1],), W, B, eps)
 
 
@@ -343,12 +396,13 @@ def tvd_ref(p, q, reduction, use_labels, ignore_index, label_seed):
 
 # --- Element-wise and norm layers ------------------------------------------------
 # Dynamic Tanh: y = tanh(alpha * x) * gamma + beta. Its backward sizes its
-# buffers from the GPU's SM count and so only runs on a GPU.
-def dyt(x, alpha, gamma, beta, use_beta):
+# buffers from the GPU's SM count, so on CPU it runs with num_sms set.
+def dyt(x, alpha, gamma, beta, use_beta, num_sms=None):
+    _set_num_sms(num_sms)
     return liger_dyt(x, alpha, gamma, beta if use_beta else None)
 
 
-def dyt_ref(x, alpha, gamma, beta, use_beta):
+def dyt_ref(x, alpha, gamma, beta, use_beta, num_sms=None):
     y = torch.tanh(alpha * x) * gamma
     return y + beta if use_beta else y
 
@@ -378,13 +432,14 @@ def sparsemax_ref(x, dim):
 
 # PolyNorm: y = w0 * norm(x^3) + w1 * norm(x^2) + w2 * norm(x) + b, with
 # norm(u) = u / sqrt(mean(u^2) + eps).
-def poly_norm(X, W, B, eps, in_place):
+def poly_norm(X, W, B, eps, in_place, num_sms=None):
+    _set_num_sms(num_sms)
     # Liger's module holds a 0-d bias; its backward returns a 0-d gradient.
     out = liger_poly_norm(X, W, B.reshape(()), eps=eps, in_place=in_place)
     return _CopyGrad.apply(out) if in_place else out
 
 
-def poly_norm_ref(X, W, B, eps, in_place):
+def poly_norm_ref(X, W, B, eps, in_place, num_sms=None):
     def norm(u):
         return u * torch.rsqrt(u.pow(2).mean(-1, keepdim=True) + eps)
 
@@ -403,12 +458,13 @@ def group_norm_ref(X, W, B, eps):
 
 
 # Fused residual add + RMSNorm: returns (normed, residual sum).
-def fused_add_rms_norm(X, R, W, eps, offset, casting_mode, in_place):
+def fused_add_rms_norm(X, R, W, eps, offset, casting_mode, in_place, num_sms=None):
+    _set_num_sms(num_sms)
     out, residual = liger_fused_add_rms_norm(X, R, W, eps, offset=offset, casting_mode=casting_mode, in_place=in_place)
     return (_CopyGrad.apply(out), _CopyGrad.apply(residual)) if in_place else (out, residual)
 
 
-def fused_add_rms_norm_ref(X, R, W, eps, offset, casting_mode, in_place):
+def fused_add_rms_norm_ref(X, R, W, eps, offset, casting_mode, in_place, num_sms=None):
     S = X + R
     return rms_norm_ref(S, W, eps, offset, casting_mode, in_place), S
 
@@ -422,10 +478,12 @@ _mod_params = Params(
     in_place=(False, True),
     use_weight=(True, False),
     use_shift=(True, False),
+    num_sms=NUM_SMS,
 )
 
 
-def modulated_rms_norm(X, W, scale, shift, eps, offset, casting_mode, in_place, use_weight, use_shift):
+def modulated_rms_norm(X, W, scale, shift, eps, offset, casting_mode, in_place, use_weight, use_shift, num_sms=None):
+    _set_num_sms(num_sms)
     out = liger_modulated_rms_norm(
         X, W if use_weight else None, scale, shift if use_shift else None, eps=eps, offset=offset,
         casting_mode=casting_mode, in_place=in_place,
@@ -433,7 +491,7 @@ def modulated_rms_norm(X, W, scale, shift, eps, offset, casting_mode, in_place, 
     return _CopyGrad.apply(out) if in_place else out
 
 
-def modulated_rms_norm_ref(X, W, scale, shift, eps, offset, casting_mode, in_place, use_weight, use_shift):
+def modulated_rms_norm_ref(X, W, scale, shift, eps, offset, casting_mode, in_place, use_weight, use_shift, num_sms=None):
     if casting_mode == "none" and X.dtype in (torch.float16, torch.bfloat16):
         # Liger saves the inverse RMS in the input dtype here too; see _NoneModeRMSNorm.
         y = _NoneModeRMSNorm.apply(X, W if use_weight else torch.ones_like(W), eps, offset if use_weight else 0.0)
@@ -592,7 +650,7 @@ TARGETS = [
         layer_norm_ref,
         [Tensor("X", ROW_N), Tensor("W", ("N",)), Tensor("B", ("N",))],
         DIMS,
-        params=_eps,
+        params=Params(eps=(1e-6, 1e-5), num_sms=NUM_SMS),
         values=LAYER_NORM_VALUES,
         backward=True,
     ),
@@ -672,7 +730,8 @@ TARGETS = [
         dyt_ref,
         [Tensor("x", ROW_N), Tensor("alpha", ("ONE",)), Tensor("gamma", ("N",)), Tensor("beta", ("N",))],
         {**DIMS, "ONE": Dim(min=1, max=1)},
-        params=Params(use_beta=(True, False)),
+        params=Params(use_beta=(True, False), num_sms=DYT_NUM_SMS),
+        backward=True,
     ),
     Target("relu_squared", relu_squared, relu_squared_ref, [Tensor("x", ROW_N)], DIMS, backward=True),
     Target(
@@ -694,7 +753,7 @@ TARGETS = [
         poly_norm_ref,
         [Tensor("X", ROW_N), Tensor("W", ("THREE",)), Tensor("B", ("ONE",))],
         {**DIMS, "THREE": Dim(min=3, max=3), "ONE": Dim(min=1, max=1)},
-        params=Params(eps=(1e-6, 1e-5), in_place=(False, True)),
+        params=Params(eps=(1e-6, 1e-5), in_place=(False, True), num_sms=NUM_SMS),
         # x^3 overflows float16 for the larger value classes.
         values=LOG_VALUES,
         backward=True,
