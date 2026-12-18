@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 from pathlib import Path
 
 
@@ -37,7 +38,7 @@ def _fuzz_one(target_name: str, a: dict):
     corpus = Corpus(Path(a["corpus"]) if a["corpus"] else None, project.name, target.name)
     return fuzz_target(
         target, a["device"], iterations=a["iterations"], seconds=a["seconds"], seed=a["seed"], corpus=corpus,
-        feedback=a["feedback"],
+        feedback=a["feedback"], deadline=a.get("deadline"),
     )
 
 
@@ -121,17 +122,22 @@ def cmd_run(args) -> int:
 
     jobs = max(1, min(args.jobs or os.cpu_count() or 1, len(targets)))
     seconds = args.seconds
+    deadline = None
     if args.total_seconds is not None:
         # Split one wall-clock budget over the targets that run on this
         # device; with parallel jobs, targets run in ceil(n / jobs) rounds.
         seconds = args.total_seconds / -(-len(targets) // jobs)
+        # Every target also stops at the end of the whole budget, so a target
+        # that overran its share cannot push the last round past the CI job
+        # limit (where the job is cancelled and every result is lost).
+        deadline = time.time() + args.total_seconds
     print(
         f"fuzzing {project.name} on {device}: {len(targets)} target(s), seed {args.seed}, {jobs} parallel job(s)"
         + (f", {seconds:.0f}s per target" if seconds else "")
     )
     fuzz_args = dict(
         project=args.project, device=device, iterations=args.iterations, seconds=seconds, seed=args.seed,
-        corpus=args.corpus, feedback=args.feedback,
+        corpus=args.corpus, feedback=args.feedback, deadline=deadline,
     )
     if jobs == 1:
         def run_all():
@@ -139,7 +145,7 @@ def cmd_run(args) -> int:
                 corpus = Corpus(Path(args.corpus) if args.corpus else None, project.name, t.name)
                 yield fuzz_target(
                     t, device, iterations=args.iterations, seconds=seconds, seed=args.seed, corpus=corpus,
-                    feedback=args.feedback,
+                    feedback=args.feedback, deadline=deadline,
                 )
     else:
         def run_all():
@@ -158,6 +164,7 @@ def cmd_run(args) -> int:
         print(
             f"  {r.target}: replayed {r.corpus_replayed} corpus case(s), fuzzed {r.cases}, "
             f"+{r.corpus_added} corpus, {len(r.findings)} finding(s), {r.seconds:.1f}s"
+            + (f", {r.replay_skipped} corpus case(s) not replayed (out of time)" if r.replay_skipped else "")
         )
         if r.interpreter_coverage:
             c = r.interpreter_coverage

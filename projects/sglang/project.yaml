@@ -16,5 +16,6 @@ install:
     python/sglang/kernels/ops/quantization/fp8_kernel.py
     python/sglang/kernels/ops/quantization/fp8_utils.py
     python/sglang/kernels/ops/moe/fused_moe_triton_kernels.py
+    python/sglang/kernels/ops/moe/fused_moe_triton_host_copy.py
     python/sglang/kernels/numerics.py
 targets: targets.py

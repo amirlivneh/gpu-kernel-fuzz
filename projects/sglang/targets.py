@@ -88,6 +88,14 @@ def _unsupported(name):
     return fail
 
 
+# Host-copied (paged) expert weights: Triton helpers the MoE kernel calls
+# only when b_host_ptr is set, and a host-side kwargs builder.
+_host_copy = _load(
+    "moe/fused_moe_triton_host_copy.py",
+    "matmul_with_host_expert",
+    "paged_expert_kernel_kwargs",
+    "spread_missing_expert_blocks",
+)
 _moe = _load(
     "moe/fused_moe_triton_kernels.py",
     "invoke_fused_moe_kernel",
@@ -103,6 +111,9 @@ _moe = _load(
     per_token_group_quant_fp8=_fp8._per_token_group_quant_8bit_raw,
     sglang_per_token_group_quant_fp8=_fp8._per_token_group_quant_8bit_raw,
     scaled_fp8_quant=_unsupported("scaled_fp8_quant"),
+    matmul_with_host_expert=_host_copy.matmul_with_host_expert,
+    paged_expert_kernel_kwargs=_host_copy.paged_expert_kernel_kwargs,
+    spread_missing_expert_blocks=_host_copy.spread_missing_expert_blocks,
 )
 
 TOKENS = Dim(min=1, max=256, hints=(1, 16, 63, 64, 65, 128, 256))

@@ -54,6 +54,8 @@ class TargetResult:
     corpus_added: int = 0
     invalid: int = 0
     seconds: float = 0.0
+    # Corpus cases not replayed because the time budget ran out first.
+    replay_skipped: int = 0
     findings: list[Finding] = field(default_factory=list)
     # Set when the target could not be exercised at all (every case errored),
     # which points at the setup, not at a kernel bug.
@@ -145,6 +147,7 @@ def fuzz_target(
     log=print,
     feedback: str = "auto",
     mutate_fraction: float = 0.5,
+    deadline: Optional[float] = None,
 ) -> TargetResult:
     """Fuzz one target.
 
@@ -152,6 +155,11 @@ def fuzz_target(
     derives half of the new cases by mutating them; "input-class" keeps one
     case per input class and only samples fresh cases; "auto" picks
     "interpreter" when TRITON_INTERPRET=1, else "input-class".
+
+    seconds bounds this target's run; deadline (a time.time() value) bounds
+    the whole project run. Corpus replay, fuzzing and shrinking all stop at
+    the earlier of the two, so one slow target cannot overrun a CI job.
+    Shrinking a finding gets a short grace period past it.
     """
     if feedback == "auto":
         feedback = "interpreter" if cov.interpreter_active() else "input-class"
@@ -175,6 +183,13 @@ def fuzz_target(
     run = lambda t, c: check(t, c, device)  # noqa: E731
     start = time.monotonic()
     corpus = corpus or Corpus(None, "", target.name)
+    end = min(
+        time.time() + seconds if seconds is not None else float("inf"),
+        deadline if deadline is not None else float("inf"),
+    )
+
+    def out_of_time() -> bool:
+        return time.time() > end
 
     def record_failure(case: Case, verdict: Verdict, regression: bool) -> bool:
         """Shrink and store a failure. Returns True when the finding cap is hit."""
@@ -187,7 +202,8 @@ def fuzz_target(
         # cannot eat the whole budget.
         if by_kind_dtype[key] > 3:
             return False
-        small, small_v = shrink(target, case, verdict, run)
+        grace = min(600.0, 0.05 * seconds) if seconds is not None else 600.0
+        small, small_v = shrink(target, case, verdict, run, deadline=max(end, time.time()) + grace)
         finding = Finding(target.name, small_v.kind, small, case, small_v.detail, regression=regression, dtypes=[small.dtype])
         if finding.signature in by_signature:
             prior = by_signature[finding.signature]
@@ -215,6 +231,9 @@ def fuzz_target(
             # The target no longer draws these values or this dtype (they
             # were dropped as a source of noise); the case is out of scope.
             continue
+        if out_of_time():
+            result.replay_skipped += 1
+            continue
         result.corpus_replayed += 1
         began = time.monotonic()
         verdict = check(target, case, device, tracer)
@@ -233,7 +252,7 @@ def fuzz_target(
     # 2. Fuzz new cases.
     exceptions_only = 0
     while result.cases < iterations and len(result.findings) < max_findings:
-        if seconds is not None and time.monotonic() - start > seconds:
+        if out_of_time():
             break
         if tracer is not None and result.cases % 32 == 0:
             sizes = tracer.sizes()
