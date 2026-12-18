@@ -40,8 +40,9 @@ def write_reports(
                 "target": r.target,
                 "cases": r.cases,
                 "corpus_replayed": r.corpus_replayed,
+                "replay_skipped": r.replay_skipped,
                 "corpus_added": r.corpus_added,
-                "corpus_size": r.corpus_replayed + r.corpus_added,
+                "corpus_size": r.corpus_replayed + r.replay_skipped + r.corpus_added,
                 "invalid": r.invalid,
                 "error": r.error,
                 "seconds": round(r.seconds, 2),
@@ -70,7 +71,7 @@ def write_reports(
     lines += ["| Target | Corpus replayed | Fuzzed | Corpus added | Findings | Seconds |", "|---|---|---|---|---|---|"]
     for r in results:
         lines.append(
-            f"| `{r.target}` | {r.corpus_replayed} | {r.cases} | {r.corpus_added} | {len(r.findings)} | {r.seconds:.1f} |"
+            f"| `{r.target}` | {r.corpus_replayed}{f' ({r.replay_skipped} skipped, out of time)' if r.replay_skipped else ''} | {r.cases} | {r.corpus_added} | {len(r.findings)} | {r.seconds:.1f} |"
         )
     lines.append("")
     covered = [r for r in results if r.interpreter_coverage]

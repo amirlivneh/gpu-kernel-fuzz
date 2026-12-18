@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from typing import Callable
 
@@ -27,9 +28,17 @@ def shrink(
     verdict: Verdict,
     run: Callable[[Target, Case], Verdict],
     max_attempts: int = 200,
+    deadline: float | None = None,
 ) -> tuple[Case, Verdict]:
-    """Greedy shrinking: keep any simplification that fails with the same kind."""
+    """Greedy shrinking: keep any simplification that fails with the same kind.
+
+    Stops after max_attempts runs, or once time.time() passes deadline, and
+    returns the smallest failing case found so far.
+    """
     attempts = 0
+
+    def exhausted() -> bool:
+        return attempts >= max_attempts or (deadline is not None and time.time() > deadline)
     if case.view is not None:
         # A failure on a special view (NaN padding, strides, transposed) that
         # also fails on plain zero-padded rows is that simpler bug, whatever
@@ -53,7 +62,7 @@ def shrink(
 
     best, best_v = case, verdict
     improved = True
-    while improved and attempts < max_attempts:
+    while improved and not exhausted():
         improved = False
         # Simplify the environment first, then the sizes.
         for simpler in (
@@ -61,7 +70,7 @@ def shrink(
             replace(best, view=None) if best.view is not None else None,
             replace(best, values="normal") if best.values != "normal" else None,
         ):
-            if simpler is not None and attempts < max_attempts:
+            if simpler is not None and not exhausted():
                 v = still_fails(simpler)
                 if v:
                     best, best_v, improved = simpler, v, True
@@ -69,7 +78,7 @@ def shrink(
         if isinstance(target.params, Params):
             for name in target.params.settings():
                 default = target.params.space[name][0]
-                if attempts >= max_attempts or name not in best.params or best.params[name] == default:
+                if exhausted() or name not in best.params or best.params[name] == default:
                     continue
                 cand = replace(best, params={**best.params, name: default})
                 v = still_fails(cand)
@@ -82,7 +91,7 @@ def shrink(
             else:
                 values = _smaller_values(best.dims[name], dim.min)
             for value in values:
-                if attempts >= max_attempts:
+                if exhausted():
                     break
                 cand = replace(best, dims={**best.dims, name: value})
                 v = still_fails(cand)

@@ -320,3 +320,40 @@ def test_repro_inputs_match_for_sparse_values_and_int_ranges():
     got = ns["make_inputs"]()
     want = build_inputs(t, case, "cpu")
     assert torch.equal(got[0], want["x"]) and torch.equal(got[1], want["q"])
+
+
+def test_project_deadline_stops_replay_and_fuzzing(example, tmp_path):
+    """A target started after the project's wall-clock budget ran out
+    replays no corpus and fuzzes nothing, but keeps its corpus."""
+    import time
+
+    corpus = Corpus(tmp_path, "example-softmax", "softmax")
+    fuzz_target(example["softmax"], DEVICE, iterations=10, seed=1, corpus=corpus, log=lambda *_: None)
+    saved = len(corpus.entries)
+    assert saved > 0
+    corpus = Corpus(tmp_path, "example-softmax", "softmax")
+    result = fuzz_target(
+        example["softmax"], DEVICE, iterations=10, seed=2, corpus=corpus, deadline=time.time() - 1,
+        log=lambda *_: None,
+    )
+    assert result.cases == 0 and result.corpus_replayed == 0
+    assert result.replay_skipped == saved
+    assert len(Corpus(tmp_path, "example-softmax", "softmax").entries) == saved
+
+
+def test_shrink_stops_at_its_deadline():
+    import time
+
+    from gpu_kernel_fuzz.oracle import Verdict
+    from gpu_kernel_fuzz.shrink import shrink
+
+    t = _quant_target()
+    big = Case("quant", {"M": 4, "K": 4096}, "float32", "normal", "contiguous", 1)
+    calls = []
+
+    def run(tt, cc):
+        calls.append(cc)
+        return Verdict(False, "numeric")
+
+    small, _ = shrink(t, big, Verdict(False, "numeric"), run, deadline=time.time() - 1)
+    assert small == big and calls == []
