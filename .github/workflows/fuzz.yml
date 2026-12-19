@@ -50,7 +50,7 @@ jobs:
       # Nth target), so up to 19 jobs fuzz at once: the Free plan runs 20
       # jobs at a time, which leaves room for ci and the jobs below. Each job
       # fuzzes up to 4 targets at once, one per runner core. Shard counts
-      # follow the CPU target counts (fla 132, liger 41, unsloth 33, vllm 9,
+      # follow the CPU target counts (fla 132, liger 57, unsloth 33, vllm 9,
       # sglang 8, torchao 8, gemlite 5, flaggems 143). A job with more targets
       # than cores runs them in rounds, each with a share of the time.
       matrix:

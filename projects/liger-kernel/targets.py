@@ -7,17 +7,25 @@ float64 PyTorch reference built from the textbook definition.
 import torch
 import torch.nn.functional as F
 from liger_kernel.ops.experimental.embedding import LigerEmbeddingFunction
+from liger_kernel.ops.fused_moe import LigerFusedMoEFunction
 from liger_kernel.ops.llama4_rope import LigerLlama4RopeFunction
+from liger_kernel.transformers.grpo_loss import triton_grpo_loss
 from liger_kernel.transformers.functional import (
+    liger_attn_res,
     liger_cross_entropy,
     liger_dyt,
     liger_fused_add_rms_norm,
+    liger_fused_linear_cross_entropy,
+    liger_fused_linear_jsd,
+    liger_fused_linear_kl_div,
+    liger_fused_neighborhood_attention,
     liger_geglu,
     liger_group_norm,
     liger_jsd,
     liger_kl_div,
     liger_layer_norm,
     liger_modulated_rms_norm,
+    liger_multi_token_attention,
     liger_poly_norm,
     liger_qwen2vl_mrope,
     liger_relu_squared,
@@ -622,6 +630,355 @@ def _modulated_magnitude(X, W, scale, shift, use_weight, use_shift, offset, **_)
     return max(1.0, min(bound, float(gain) * 8.0 + (float(shift.abs().max()) if use_shift else 0.0)))
 
 
+
+# --- Fused linear + loss (the lm_head matmul fused with the loss) --------------
+# Liger computes x @ W.T chunk by chunk in the input dtype and the loss and its
+# gradient in fp32, so the logits round once to the input dtype. The
+# reference uses the exact logits; atol scales with sum_k |x_ik| |w_jk| (the
+# size of that rounding), via the logits' largest magnitude.
+def _flce_logits(x, W, b, use_bias):
+    out = x @ W.T
+    return out + b if use_bias else out
+
+
+def _lm_head_scale(x, W, **_):
+    return max(1.0, float((x.abs() @ W.abs().T).max()))
+
+
+def _distill_scale(student, student_W, temperature, teacher=None, teacher_W=None, **_):
+    s = float((student.abs() @ student_W.abs().T).max())
+    if teacher is not None:
+        s = max(s, float((teacher.abs() @ teacher_W.abs().T).max()))
+    return max(1.0, s / temperature)
+
+
+_flce_params = Params(
+    label_seed=Seed(),
+    ignore_index=(-100, 0),
+    ignore=(0.0, 0.25, 0.9),
+    reduction=("mean", "sum", "none"),
+    use_bias=(False, True),
+    use_weight=(False, True),
+    label_smoothing=(0.0, 0.1),
+    lse_square_scale=(0.0, 1e-4),
+    softcap=(None, 30.0),
+    return_z_loss=(False, True),
+    accum_fp32=(False, True),
+)
+
+
+def fused_linear_cross_entropy(x, W, b, weight, label_seed, ignore_index, ignore, reduction, use_bias, use_weight,
+                               label_smoothing, lse_square_scale, softcap, return_z_loss, accum_fp32):
+    labels = _ce_labels(label_seed, ignore, ignore_index, x.shape[0], W.shape[0]).to(x.device)
+    out = liger_fused_linear_cross_entropy(
+        x,
+        W,
+        labels,
+        bias=b if use_bias else None,
+        ce_weight=weight if use_weight else None,
+        ignore_index=ignore_index,
+        lse_square_scale=lse_square_scale,
+        label_smoothing=label_smoothing,
+        reduction=reduction,
+        softcap=softcap,
+        return_z_loss=return_z_loss,
+        accum_dtype=torch.float32 if accum_fp32 else None,
+    )
+    if not return_z_loss:
+        return out
+    return out.loss, out.z_loss.detach()
+
+
+def fused_linear_cross_entropy_ref(x, W, b, weight, label_seed, ignore_index, ignore, reduction, use_bias,
+                                   use_weight, label_smoothing, lse_square_scale, softcap, return_z_loss,
+                                   accum_fp32):
+    return cross_entropy_ref(
+        _flce_logits(x, W, b, use_bias), weight, label_seed, ignore_index, ignore, reduction, use_weight,
+        label_smoothing, lse_square_scale, return_z_loss, softcap, False, False,
+    )
+
+
+_fljsd_params = Params(
+    beta=(0.5, 0.0, 1.0, 0.1),
+    temperature=(1.0, 2.0, 0.7),
+    use_labels=(False, True),
+    ignore_index=(-100, 3),
+    label_seed=Seed(),
+    accum_fp32=(False, True),
+)
+
+
+def fused_linear_jsd(student, student_W, teacher, teacher_W, beta, temperature, use_labels, ignore_index, label_seed,
+                     accum_fp32):
+    labels = _row_labels(label_seed, student.shape[0], ignore_index, student.device) if use_labels else None
+    return liger_fused_linear_jsd(
+        student, student_W, teacher, teacher_W, shift_labels=labels, jsd_beta=beta, ignore_index=ignore_index,
+        temperature=temperature, accum_dtype=torch.float32 if accum_fp32 else None,
+    )
+
+
+def fused_linear_jsd_ref(student, student_W, teacher, teacher_W, beta, temperature, use_labels, ignore_index,
+                         label_seed, accum_fp32):
+    s = torch.log_softmax(student @ student_W.T / temperature, dim=-1)
+    t = torch.log_softmax(teacher @ teacher_W.T / temperature, dim=-1)
+    return jsd_ref(s, t, beta, use_labels, ignore_index, label_seed)
+
+
+# reduction="none" is refused by the fused kernel (documented).
+_flkl_params = Params(
+    reduction=("batchmean", "sum", "mean"),
+    temperature=(1.0, 2.0, 0.7),
+    use_labels=(False, True),
+    ignore_index=(-100, 3),
+    label_seed=Seed(),
+    accum_fp32=(False, True),
+)
+
+
+def _probabilities(t):
+    # The target is a distribution: softmax of the given values, in fp32 on
+    # both sides (the kernel gets it in fp32).
+    return torch.softmax(t.float(), dim=-1)
+
+
+def fused_linear_kl_div(student, student_W, target, reduction, temperature, use_labels, ignore_index, label_seed,
+                        accum_fp32):
+    labels = _row_labels(label_seed, student.shape[0], ignore_index, student.device) if use_labels else None
+    return liger_fused_linear_kl_div(
+        student, student_W, _probabilities(target), shift_labels=labels, reduction=reduction,
+        ignore_index=ignore_index, temperature=temperature, accum_dtype=torch.float32 if accum_fp32 else None,
+    )
+
+
+def fused_linear_kl_div_ref(student, student_W, target, reduction, temperature, use_labels, ignore_index,
+                            label_seed, accum_fp32):
+    q = _probabilities(target).double()
+    logp = torch.log_softmax(student @ student_W.T / temperature, dim=-1)
+    loss = torch.where(q > 0, q * (q.clamp_min(1e-10).log() - logp), 0.0)
+    keep = torch.ones(student.shape[0], dtype=torch.bool)
+    if use_labels:
+        keep = _row_labels(label_seed, student.shape[0], ignore_index) != ignore_index
+    loss = loss * keep[:, None]
+    if reduction == "sum":
+        return loss.sum()
+    n = keep.sum()
+    return loss.sum() / (n if reduction == "batchmean" else n * loss.shape[1])
+
+
+LM_HEAD = {
+    "M": Dim(min=1, max=32, hints=(1, 8, 32)),
+    "H": Dim(min=1, max=256, hints=(16, 64, 128, 256)),
+    "V": Dim(min=1, max=4096, hints=(16, 1000, 2048, 4096)),
+}
+
+
+# --- GRPO loss (per-token, reduce=False) -----------------------------------------
+# Logits [B, L+1, V] (the last position is dropped), completion ids, the old
+# policy's log-probs near the current ones (so the ratio lands near the clip
+# range), the reference model's log-probs and per-sequence advantages.
+def _grpo_aux(logits, noise, temperature, ids_seed, use_mask):
+    B, L1, V = logits.shape
+    gen = torch.Generator().manual_seed(ids_seed)
+    ids = torch.randint(0, V, (B, L1 - 1), generator=gen)
+    mask = (torch.rand(B, L1 - 1, generator=gen) < 0.8).to(torch.int64) if use_mask else None
+    with torch.no_grad():
+        logp = torch.log_softmax(logits[:, :-1].float() / temperature, dim=-1)
+        logp = logp.gather(-1, ids[..., None].to(logits.device)).squeeze(-1).cpu()
+    noise = noise[:, :, :-1].float().cpu()
+    old = (logp + 0.3 * noise[0]).contiguous()
+    ref = (logp + 0.3 * noise[1]).contiguous()
+    return ids, mask, old, ref
+
+
+_grpo_params = Params(
+    ids_seed=Seed(),
+    temperature=(1.0, 0.9, 0.7),
+    beta=(0.04, 0.0),
+    eps=((0.2, 0.2), (0.2, 0.28)),
+    delta=(None, 1.5),
+    use_bias_correction_kl=(False, True),
+    use_old=(True, False),
+    use_mask=(True, False),
+    level=("token", "sequence"),
+)
+
+
+def grpo_loss(logits, noise, advantages, ids_seed, temperature, beta, eps, delta, use_bias_correction_kl, use_old,
+              use_mask, level):
+    dev = logits.device
+    ids, mask, old, ref = _grpo_aux(logits, noise, temperature, ids_seed, use_mask)
+    loss, kl, clipped = triton_grpo_loss(
+        logits.contiguous(),
+        old.to(dev) if use_old else None,
+        ref.to(dev),
+        ids.to(dev),
+        advantages.float().contiguous(),
+        mask.to(dev) if use_mask else None,
+        temperature=temperature,
+        beta=beta,
+        eps_low=eps[0],
+        eps_high=eps[1],
+        inplace=False,
+        loss_type="grpo",
+        importance_sampling_level=level,
+        reduce=False,
+        delta=delta,
+        use_bias_correction_kl=use_bias_correction_kl,
+    )
+    # kl and is_clipped are metrics (the loss already holds beta * kl): no
+    # gradient flows back through them.
+    out = (loss, clipped.detach())
+    return out + ((kl.detach(),) if beta else ())
+
+
+def grpo_loss_ref(logits, noise, advantages, ids_seed, temperature, beta, eps, delta, use_bias_correction_kl,
+                  use_old, use_mask, level):
+    ids, mask, old, ref = _grpo_aux(logits, noise, temperature, ids_seed, use_mask)
+    m = mask.double() if use_mask else torch.ones(ids.shape, dtype=torch.float64)
+    logp = torch.log_softmax(logits[:, :-1] / temperature, dim=-1).gather(-1, ids[..., None]).squeeze(-1)
+    log_ratio = logp - old.double() if use_old else logp - logp.detach()
+    if level == "sequence":
+        log_ratio = ((log_ratio * m).sum(-1) / m.sum(-1).clamp(min=1.0))[:, None].expand_as(logp)
+    coef1 = log_ratio.exp()
+    a = advantages.double()[:, None]
+    coef2 = coef1.clamp(1 - eps[0], 1 + eps[1])
+    clipped = ((coef1 < 1 - eps[0]) & (a < 0)) | ((coef1 > 1 + eps[1]) & (a > 0))
+    c1 = coef1.clamp(max=delta) if delta is not None else coef1
+    loss = -torch.minimum(c1 * a, coef2 * a)
+    kl = None
+    if beta:
+        d = ref.double() - logp
+        kl = d.exp() - d - 1
+        if use_bias_correction_kl:
+            kl = kl * coef1
+        loss = loss + beta * kl
+    loss, clipped = loss * m, clipped.double() * m
+    out = (loss, clipped)
+    return out + (((kl * m).detach(),) if beta else ())
+
+
+GRPO_DIMS = {
+    "B": Dim(min=1, max=4, hints=(1, 2, 4)),
+    "L1": Dim(min=2, max=33, hints=(2, 9, 17, 33)),
+    "V": Dim(min=1, max=8192, hints=(16, 1000, 4096, 8192)),
+    "TWO": Dim(min=2, max=2),
+}
+
+
+# --- Fused MoE (grouped GEMM: gather, gate/up + SwiGLU, down, weighted sum) -------
+# Routing (top-k experts per token and their weights) comes from a seed.
+def _moe_routing(seed, T, E, k, device):
+    gen = torch.Generator().manual_seed(seed)
+    k = min(k, E)
+    idx = torch.stack([torch.randperm(E, generator=gen)[:k] for _ in range(T)]) if T else torch.zeros(0, k, dtype=torch.long)
+    w = torch.rand(T, k, generator=gen).softmax(-1)
+    return idx.to(torch.int32).to(device), w.to(device)
+
+
+# gate_up comes as [E, 2, I, H] (gate rows, then up rows) so its middle dim is
+# twice down's I; it is passed as the [E, 2 * I, H] view Liger takes.
+def fused_moe(x, gate_up, down, route_seed, top_k):
+    E, _, I, H = gate_up.shape
+    idx, w = _moe_routing(route_seed, x.shape[0], E, top_k, x.device)
+    return LigerFusedMoEFunction.apply(x, gate_up.reshape(E, 2 * I, H), down, idx, w.to(x.dtype))
+
+
+def fused_moe_ref(x, gate_up, down, route_seed, top_k):
+    E, _, I, H = gate_up.shape
+    idx, w = _moe_routing(route_seed, x.shape[0], E, top_k, "cpu")
+    gate_up = gate_up.reshape(E, 2 * I, H)
+    out = torch.zeros_like(x)
+    for j in range(idx.shape[1]):
+        e = idx[:, j].long()
+        h = torch.einsum("th,tnh->tn", x, gate_up[e])
+        a = F.silu(h[:, :I]) * h[:, I:]
+        out = out + w[:, j, None].double() * torch.einsum("ti,thi->th", a, down[e])
+    return out
+
+
+MOE_DIMS = {
+    "T": Dim(min=1, max=32, hints=(1, 8, 32)),
+    "E": Dim(min=1, max=8, hints=(1, 4, 8)),
+    "H": Dim(min=1, max=64, hints=(16, 64)),
+    "I": Dim(min=1, max=64, hints=(16, 32, 64)),
+    "TWO": Dim(min=2, max=2),
+}
+
+
+# --- Neighborhood attention (1D sliding window around each query) -----------------
+def fused_neighborhood_attention(q, k, v, kernel_size, dilation, use_scale):
+    return liger_fused_neighborhood_attention(q, k, v, kernel_size, dilation, 0.3 if use_scale else None)
+
+
+def fused_neighborhood_attention_ref(q, k, v, kernel_size, dilation, use_scale):
+    S, D = q.shape[-2], q.shape[-1]
+    scale = 0.3 if use_scale else D ** -0.5
+    i = torch.arange(S)[:, None]
+    j = torch.arange(S)[None, :]
+    half = kernel_size // 2
+    allowed = (j >= (i - half * dilation).clamp(min=0)) & (j < (i + half * dilation + 1).clamp(max=S))
+    if dilation > 1:
+        allowed = allowed & ((j - i) % dilation == 0)
+    s = (q @ k.transpose(-1, -2)) * scale
+    s = s.masked_fill(~allowed, float("-inf"))
+    return torch.softmax(s, dim=-1) @ v
+
+
+NA_DIMS = {
+    "B": Dim(min=1, max=2, hints=(1, 2)),
+    "H": Dim(min=1, max=4, hints=(1, 2, 4)),
+    "S": Dim(min=1, max=128, hints=(1, 7, 16, 64, 128)),
+    "D": Dim(min=1, max=128, hints=(16, 32, 64, 128)),
+}
+
+
+# --- Multi-token attention (causal softmax, conv over the score map, re-mask) -----
+# A 3x3 kernel with padding 1 keeps the [L, L] score map size, which the
+# output mask needs.
+def multi_token_attention(scores, weight, bias, use_bias, sparse):
+    return liger_multi_token_attention(scores, weight, bias if use_bias else None, padding=1, sparse=sparse)
+
+
+def multi_token_attention_ref(scores, weight, bias, use_bias, sparse):
+    padding = 1
+    L = scores.shape[-1]
+    future = torch.ones(L, L, dtype=torch.bool).triu(1)
+    masked = scores.masked_fill(future, -1e9)
+    probs = sparsemax_ref(masked, -1) if sparse else torch.softmax(masked, dim=-1)
+    kq = weight.shape[-2]
+    q_pad = kq - 1
+    conv_in = F.pad(probs, (0, 0, q_pad, 2 * padding - q_pad))
+    out = F.conv2d(conv_in, weight, bias if use_bias else None, padding=(0, padding))
+    return out.masked_fill(future, 0.0)
+
+
+MTA_DIMS = {
+    "B": Dim(min=1, max=2, hints=(1, 2)),
+    "C": Dim(min=1, max=4, hints=(1, 2, 4)),
+    "L": Dim(min=1, max=64, hints=(1, 8, 16, 64)),
+    "KS": Dim(min=3, max=3),
+}
+
+
+# --- Attention residuals (softmax over depth blocks) ---------------------------------
+def attn_res(V, w_query, w_norm, eps):
+    return liger_attn_res(V, w_query, w_norm, eps)
+
+
+def attn_res_ref(V, w_query, w_norm, eps):
+    r = V * torch.rsqrt(V.pow(2).mean(-1, keepdim=True) + eps) * w_norm
+    alpha = torch.softmax((r * w_query).sum(-1), dim=0)
+    return (alpha[..., None] * V).sum(0)
+
+
+ATTN_RES_DIMS = {
+    "N": Dim(min=1, max=8, hints=(1, 2, 8)),
+    "B": Dim(min=1, max=2, hints=(1, 2)),
+    "T": Dim(min=1, max=64, hints=(1, 16, 64)),
+    "D": Dim(min=1, max=4096, hints=(64, 512, 4096)),
+}
+
+
 RMS_VARIANT_VALUES = ("normal", "zeros", "ties")
 DIMS = {"M": ROWS, "N": HIDDEN}
 ROW_N = ("M", "N")
@@ -848,5 +1205,101 @@ TARGETS = [
         backward=True,
         grad_inputs=("q", "k"),
         atol_scale=_magnitude,
+    ),
+    Target(
+        "fused_linear_cross_entropy",
+        fused_linear_cross_entropy,
+        fused_linear_cross_entropy_ref,
+        [
+            Tensor("x", ("M", "H")),
+            Tensor("W", ("V", "H")),
+            Tensor("b", ("V",)),
+            Tensor("weight", ("V",), dtype=torch.float32, values="positive"),
+        ],
+        LM_HEAD,
+        params=_flce_params,
+        atol_scale=_lm_head_scale,
+        backward=True,
+        grad_inputs=("x", "W"),
+    ),
+    Target(
+        "fused_linear_jsd",
+        fused_linear_jsd,
+        fused_linear_jsd_ref,
+        [Tensor("student", ("M", "H")), Tensor("student_W", ("V", "H")), Tensor("teacher", ("M", "H")), Tensor("teacher_W", ("V", "H"))],
+        LM_HEAD,
+        params=_fljsd_params,
+        values=tuple(v for v in LOG_VALUES if v != "constant"),
+        atol_scale=_distill_scale,
+        backward=True,
+        grad_inputs=("student", "student_W"),
+    ),
+    Target(
+        "fused_linear_kl_div",
+        fused_linear_kl_div,
+        fused_linear_kl_div_ref,
+        [Tensor("student", ("M", "H")), Tensor("student_W", ("V", "H")), Tensor("target", ("M", "V"))],
+        LM_HEAD,
+        params=_flkl_params,
+        values=tuple(v for v in LOG_VALUES if v != "constant"),
+        atol_scale=_distill_scale,
+        backward=True,
+        grad_inputs=("student", "student_W"),
+    ),
+    Target(
+        "grpo_loss",
+        grpo_loss,
+        grpo_loss_ref,
+        [Tensor("logits", ("B", "L1", "V")), Tensor("noise", ("TWO", "B", "L1")), Tensor("advantages", ("B",))],
+        GRPO_DIMS,
+        params=_grpo_params,
+        values=STABLE_VALUES,
+        backward=True,
+        grad_inputs=("logits",),
+    ),
+    Target(
+        "fused_moe",
+        fused_moe,
+        fused_moe_ref,
+        [Tensor("x", ("T", "H")), Tensor("gate_up", ("E", "TWO", "I", "H")), Tensor("down", ("E", "H", "I"))],
+        MOE_DIMS,
+        params=Params(route_seed=Seed(), top_k=(2, 1, 4, 8)),
+        # Two chained matmuls with an fp16/bf16 intermediate: "peaked" and
+        # "large" values overflow it, as they do in PyTorch.
+        values=("normal", "small", "zeros", "tiny", "ties"),
+        atol_scale="output",
+        backward=True,
+    ),
+    Target(
+        "fused_neighborhood_attention",
+        fused_neighborhood_attention,
+        fused_neighborhood_attention_ref,
+        [Tensor("q", ("B", "H", "S", "D")), Tensor("k", ("B", "H", "S", "D")), Tensor("v", ("B", "H", "S", "D"))],
+        NA_DIMS,
+        params=Params(kernel_size=(7, 3, 5, 9), dilation=(1, 2, 3), use_scale=(False, True)),
+        atol_scale="output",
+        backward=True,
+    ),
+    Target(
+        "multi_token_attention",
+        multi_token_attention,
+        multi_token_attention_ref,
+        [Tensor("scores", ("B", "C", "L", "L")), Tensor("weight", ("C", "C", "KS", "KS")), Tensor("bias", ("C",))],
+        MTA_DIMS,
+        params=Params(use_bias=(False, True), sparse=(False, True)),
+        values=STABLE_VALUES,
+        unsupported=(r"only supports fp32 input scores",),
+        backward=True,
+        grad_inputs=("scores", "weight"),
+    ),
+    Target(
+        "attn_res",
+        attn_res,
+        attn_res_ref,
+        [Tensor("V", ("N", "B", "T", "D")), Tensor("w_query", ("D",)), Tensor("w_norm", ("D",))],
+        ATTN_RES_DIMS,
+        params=_eps,
+        values=LAYER_NORM_VALUES,
+        backward=True,
     ),
 ]
