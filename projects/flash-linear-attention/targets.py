@@ -18,7 +18,21 @@ import random
 import unittest.mock
 
 import torch
+import torch.nn.functional as F
+from fla.modules.activations import logsigmoid as fla_logsigmoid
+from fla.modules.activations import powglu as fla_powglu
+from fla.modules.activations import sigmoid as fla_sigmoid
+from fla.modules.activations import sigmoidglu as fla_sigmoidglu
+from fla.modules.activations import swiglu as fla_swiglu
+from fla.modules.activations import swish as fla_swish
+from fla.modules.activations.ops import elu_p1 as fla_elu_p1
+from fla.modules.causal_conv1d.ops import causal_conv1d as fla_causal_conv1d
 from fla.modules.fused_linear_cross_entropy.ops import logsumexp_fwd
+from fla.modules.norm.fused_norm_gate import layer_norm_gated as fla_layer_norm_gated
+from fla.modules.norm.fused_norm_gate import rms_norm_gated as fla_rms_norm_gated
+from fla.modules.rotary.ops import rotary_embedding as fla_rotary_embedding
+from fla.modules.rotary.ops import rotary_embedding_ref as fla_rotary_embedding_ref
+from fla.modules.token_shift.ops import token_shift as fla_token_shift
 from fla.modules.norm.l2norm import l2norm
 from fla.modules.norm.layernorm import rms_norm as fla_rms_norm
 from fla.ops.gla import chunk_gla, fused_recurrent_gla
@@ -110,6 +124,7 @@ from fla.ops.cyfa import chunk_cyfa, fused_recurrent_cyfa
 from fla.ops.cyfa.naive import naive_recurrent_cyfa
 
 from gpu_kernel_fuzz import Dim, Params, Seed, Target, Tensor
+from gpu_kernel_fuzz.spec import VALUE_DISTRIBUTIONS
 
 ROWS = Dim(min=1, max=64, hints=(1, 8, 16, 32, 64))
 HIDDEN = Dim(min=1, max=8192)
@@ -2589,6 +2604,177 @@ def cyfa_ref(*args, checkpoint_level=0, **settings):
 # through fla's input guard and autotuner, which run on CPU since the
 # interpreter shim answers driver queries. logsumexp_fwd is a forward-only
 # helper (no autograd).
+
+# --- fla.modules: activations, short convolution, gated norms, token shift, RoPE --
+# The layers fla's models build around the sequence-mixing ops. Each is
+# compared with its definition in float64 (RoPE with fla's own reference).
+def unary_activation(x, op, temperature):
+    if op == "logsigmoid":
+        return fla_logsigmoid(x, temperature)
+    return {"sigmoid": fla_sigmoid, "swish": fla_swish, "elu_p1": fla_elu_p1}[op](x)
+
+
+def unary_activation_ref(x, op, temperature):
+    if op == "logsigmoid":
+        return F.logsigmoid(x) / temperature
+    if op == "sigmoid":
+        return torch.sigmoid(x)
+    if op == "swish":
+        return x * torch.sigmoid(x)
+    return F.elu(x) + 1.0
+
+
+def glu_activation(x, y, op, power):
+    if op == "powglu":
+        return fla_powglu(x, y, power)
+    return {"swiglu": fla_swiglu, "sigmoidglu": fla_sigmoidglu}[op](x, y)
+
+
+def glu_activation_ref(x, y, op, power):
+    if op == "swiglu":
+        return x * torch.sigmoid(x) * y
+    if op == "sigmoidglu":
+        return torch.sigmoid(x) * y
+    # PowGLU: x ** (power / (sqrt(x) + 1)) * sigmoid(x) for x > 0, swish below.
+    xp = torch.where(x > 0, x, torch.ones_like(x))
+    gate = torch.where(x > 0, xp ** (power / (xp.sqrt() + 1)), x) * torch.sigmoid(x)
+    return gate * y
+
+
+# Depthwise causal convolution: y_t = act(sum_k w[:, k] x_{t-W+1+k} + b) + r_t.
+# initial_state [B, D, W] holds the W inputs before t = 0 (the oldest unused).
+def causal_conv1d(x, weight, bias, residual, init, use_bias, use_residual, use_init, final_state, activation):
+    y, state = fla_causal_conv1d(
+        x,
+        weight,
+        bias if use_bias else None,
+        residual if use_residual else None,
+        initial_state=init if use_init else None,
+        output_final_state=final_state,
+        activation=activation,
+    )
+    return (y, state) if final_state else y
+
+
+def causal_conv1d_ref(x, weight, bias, residual, init, use_bias, use_residual, use_init, final_state, activation):
+    B, T, D = x.shape
+    W = weight.shape[1]
+    before = init.transpose(1, 2) if use_init else x.new_zeros(B, W, D)
+    xp = torch.cat([before, x], dim=1)
+    y = sum(weight[:, k] * xp[:, 1 + k:1 + k + T] for k in range(W))
+    if use_bias:
+        y = y + bias
+    if activation == "swish":
+        y = y * torch.sigmoid(y)
+    if use_residual:
+        y = y + residual
+    if not final_state:
+        return y
+    return y, xp[:, -W:].transpose(1, 2)
+
+
+CONV_DIMS = {
+    "B": Dim(min=1, max=3, hints=(1, 2)),
+    "T": Dim(min=1, max=200, hints=(1, 3, 16, 64, 65, 128)),
+    "D": Dim(min=1, max=300, hints=(16, 64, 128, 256)),
+    "W": Dim(min=2, max=4, hints=(2, 3, 4)),
+}
+_conv_params = Params(
+    use_bias=(False, True),
+    use_residual=(False, True),
+    use_init=(False, True),
+    final_state=(False, True),
+    activation=(None, "swish"),
+)
+
+
+def norm_gated(x, g, weight, bias, residual, rms, activation, use_bias, use_residual, prenorm, residual_in_fp32, eps):
+    fn = fla_rms_norm_gated if rms else fla_layer_norm_gated
+    out = fn(
+        x, g, weight, bias if use_bias else None, activation=activation,
+        residual=residual if use_residual else None, prenorm=prenorm, residual_in_fp32=residual_in_fp32, eps=eps,
+    )
+    return out
+
+
+def norm_gated_ref(x, g, weight, bias, residual, rms, activation, use_bias, use_residual, prenorm, residual_in_fp32,
+                   eps):
+    s = x + residual if use_residual else x
+    if rms:
+        y = s * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + eps)
+    else:
+        y = (s - s.mean(-1, keepdim=True)) * torch.rsqrt(s.var(-1, unbiased=False, keepdim=True) + eps)
+    y = y * weight
+    if use_bias:
+        y = y + bias
+    y = y * (g * torch.sigmoid(g) if activation == "swish" else torch.sigmoid(g))
+    return (y, s) if prenorm else y
+
+
+_norm_gated_params = Params(
+    rms=(True, False),
+    activation=("swish", "sigmoid"),
+    use_bias=(False, True),
+    use_residual=(False, True),
+    prenorm=(False, True),
+    residual_in_fp32=(False, True),
+    eps=(1e-6, 1e-5),
+)
+
+
+# Token shift: x_{t-1} - x_t, with x_{-1} from the cache (zeros without one).
+def token_shift(x, cache, use_cache, output_cache):
+    out = fla_token_shift(x, cache=cache if use_cache else None, output_cache=output_cache)
+    return out
+
+
+def token_shift_ref(x, cache, use_cache, output_cache):
+    prev = cache[:, None] if use_cache else x.new_zeros(x.shape[0], 1, x.shape[2])
+    y = torch.cat([prev, x[:, :-1]], dim=1) - x
+    return (y, x[:, -1]) if output_cache else y
+
+
+SHIFT_DIMS = {
+    "B": Dim(min=1, max=3, hints=(1, 2)),
+    "T": Dim(min=1, max=200, hints=(1, 2, 16, 64, 65)),
+    "D": Dim(min=1, max=512, hints=(16, 64, 256, 512)),
+}
+
+
+# RoPE on the first 2 * R of D head dims (R <= D / 2; the wrapper caps it).
+def _rope_tables(cos, sin, D):
+    r = max(1, min(cos.shape[1], D // 2))
+    return cos[:, :r].contiguous(), sin[:, :r].contiguous()
+
+
+def rotary(x, cos, sin, interleaved):
+    c, s = _rope_tables(cos, sin, x.shape[-1])
+    return fla_rotary_embedding(x, c, s, interleaved=interleaved)
+
+
+def rotary_ref(x, cos, sin, interleaved):
+    c, s = _rope_tables(cos, sin, x.shape[-1])
+    return fla_rotary_embedding_ref(x, c, s, interleaved=interleaved)
+
+
+ROPE_DIMS = {
+    "B": Dim(min=1, max=2, hints=(1, 2)),
+    "T": Dim(min=1, max=128, hints=(1, 16, 64, 128)),
+    "H": Dim(min=1, max=4, hints=(1, 2, 4)),
+    "D": Dim(min=2, max=256, hints=(16, 32, 64, 128, 256)),
+    "R": Dim(min=1, max=128, hints=(8, 16, 32, 64, 128)),
+}
+
+
+# Sums of fp16 inputs (the residual add, the convolution taps) overflow on
+# "large" and "mixed_scale" values, in PyTorch as well.
+NO_OVERFLOW_VALUES = tuple(v for v in VALUE_DISTRIBUTIONS if v not in ("large", "mixed_scale"))
+
+
+def _rope_magnitude(x, **_):
+    # x0 * cos - x1 * sin cancels: allow half an ulp of max |x| per term.
+    return max(1.0, float(x.abs().max()))
+
 TARGETS = [
     Target("l2norm", l2_norm, l2_norm_ref, [Tensor("x", ROW_N)], DIMS, params=_l2_params, backward=True),
     Target(
@@ -2835,5 +3021,69 @@ TARGETS = [
     _seq_target(
         "cyfa-fused-recurrent", cyfa_fused_recurrent, cyfa_ref, CYFA_INPUTS, _cyfa_params,
         dims=CYFA_DIMS, requires_gpu=True, backward=False,
+    ),
+    Target(
+        "unary_activation",
+        unary_activation,
+        unary_activation_ref,
+        [Tensor("x", ROW_N)],
+        DIMS,
+        params=Params(op=("swish", "sigmoid", "logsigmoid", "elu_p1"), temperature=(1.0, 2.0)),
+        backward=True,
+    ),
+    Target(
+        "glu_activation",
+        glu_activation,
+        glu_activation_ref,
+        [Tensor("x", ROW_N), Tensor("y", ROW_N)],
+        DIMS,
+        params=Params(op=("swiglu", "sigmoidglu", "powglu"), power=(3.0, 2.0)),
+        backward=True,
+    ),
+    Target(
+        "causal_conv1d",
+        causal_conv1d,
+        causal_conv1d_ref,
+        [
+            Tensor("x", ("B", "T", "D")),
+            Tensor("weight", ("D", "W")),
+            Tensor("bias", ("D",)),
+            Tensor("residual", ("B", "T", "D")),
+            Tensor("init", ("B", "D", "W")),
+        ],
+        CONV_DIMS,
+        params=_conv_params,
+        values=NO_OVERFLOW_VALUES,
+        backward=True,
+    ),
+    Target(
+        "norm_gated",
+        norm_gated,
+        norm_gated_ref,
+        [Tensor("x", ROW_N), Tensor("g", ROW_N), Tensor("weight", ("N",)), Tensor("bias", ("N",)), Tensor("residual", ROW_N)],
+        DIMS,
+        params=_norm_gated_params,
+        values=tuple(v for v in NO_OVERFLOW_VALUES if v != "constant"),
+        backward=True,
+    ),
+    Target(
+        "token_shift",
+        token_shift,
+        token_shift_ref,
+        [Tensor("x", ("B", "T", "D")), Tensor("cache", ("B", "D"))],
+        SHIFT_DIMS,
+        params=Params(use_cache=(False, True), output_cache=(False, True)),
+        backward=True,
+    ),
+    Target(
+        "rotary",
+        rotary,
+        rotary_ref,
+        [Tensor("x", ("B", "T", "H", "D")), Tensor("cos", ("T", "R"), values="unit"), Tensor("sin", ("T", "R"), values="unit")],
+        ROPE_DIMS,
+        params=Params(interleaved=(False, True)),
+        atol_scale=_rope_magnitude,
+        backward=True,
+        grad_inputs=("x",),
     ),
 ]

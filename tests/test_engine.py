@@ -205,3 +205,27 @@ def test_program_ids_accept_wrapped_grid_values():
     assert _as_int(np.int32(4)) == 4
     assert _as_int(tl.constexpr(5)) == 5
     assert _as_int(object(), 1) == 1
+
+
+@interpreter_only
+def test_same_value_stores_are_benign_with_mixed_dtypes():
+    # Two programs store the same value into one fp16 element (as fla's
+    # gated-norm backward does for rows its tiles share) while each writes
+    # its own fp32 element: no race. A different value still is one.
+    import triton
+    import triton.language as tl
+
+    from gpu_kernel_fuzz import memcheck
+
+    @triton.jit
+    def shared_store(half_ptr, single_ptr, val_ptr):
+        pid = tl.program_id(0)
+        tl.store(half_ptr, tl.load(val_ptr + pid).to(tl.float16))
+        tl.store(single_ptr + pid, pid.to(tl.float32))
+
+    memcheck.install()
+    for vals, races in (([1.5, 1.5], 0), ([1.5, 2.5], 1)):
+        half, single = torch.zeros(1, dtype=torch.float16), torch.zeros(2)
+        with memcheck.watch() as violations:
+            shared_store[(2,)](half, single, torch.tensor(vals))
+        assert [v.kind for v in violations] == ["data_race"] * races

@@ -45,6 +45,14 @@ _constants: Optional[set] = None
 _PACKAGE_DIR = os.path.dirname(os.path.realpath(__file__)) + os.sep
 
 
+def _as_u64(v: "np.ndarray") -> "np.ndarray":
+    """Raw element bytes (a void array, itemsize <= 8) as uint64 values."""
+    size = v.dtype.itemsize
+    raw = np.zeros((v.size, 8), dtype=np.uint8)
+    raw[:, :size] = v.view(np.uint8).reshape(-1, size)
+    return raw.view(np.uint64).reshape(-1)
+
+
 @dataclass
 class Violation:
     kind: str  # "out_of_bounds" | "data_race"
@@ -258,8 +266,11 @@ class _Launch:
         if not clash.any():
             return
         values = [self._stored_values(a, v, k) for _, a, v, k in self.stores]
-        if all(v is not None for v in values) and len({v.dtype for v in values}) == 1:
-            vals = np.concatenate(values)[order]
+        if all(v is not None for v in values):
+            # One launch can store several dtypes (fp16 dx next to fp32 dw):
+            # compare raw bytes widened to 8, since an address always holds
+            # one tensor's dtype.
+            vals = np.concatenate([_as_u64(v) for v in values])[order]
             clash &= vals[1:] != vals[:-1]
             if not clash.any():
                 return  # every program writes the same value: benign
