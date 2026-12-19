@@ -13,6 +13,8 @@
 #   GKF_SECONDS    "project=seconds ..." time budgets (default below)
 #   GKF_JOBS       targets fuzzed at once per project (default 6)
 #   GKF_REF        branch or commit of gpu-kernel-fuzz to run (default main)
+#   GKF_MAX_SECONDS  stop the pod (runpodctl) this long after start, as a
+#                    spending cap; reports not fetched by then are lost
 #   GKF_TORCH_INDEX  PyTorch wheel index; match it to the pod's CUDA driver
 set -u
 
@@ -23,6 +25,9 @@ exec > >(tee -a "$OUT/run.log") 2>&1
 (cd "$OUT" && nohup python3 -m http.server 8000 >/dev/null 2>&1 &)
 
 JOBS=${GKF_JOBS:-6}
+if [ -n "${GKF_MAX_SECONDS:-}" ] && [ -n "${RUNPOD_POD_ID:-}" ]; then
+  (sleep "$GKF_MAX_SECONDS"; runpodctl stop pod "$RUNPOD_POD_ID") >/dev/null 2>&1 &
+fi
 declare -A BUDGET=(
   [flash-linear-attention]=2400 [flaggems]=1800 [liger-kernel]=1500 [unsloth]=1200
   [vllm]=600 [sglang]=600 [torchao]=600 [gemlite]=600
