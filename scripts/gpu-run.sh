@@ -13,6 +13,7 @@
 #   GKF_SECONDS    "project=seconds ..." time budgets (default below)
 #   GKF_JOBS       targets fuzzed at once per project (default 6)
 #   GKF_REF        branch or commit of gpu-kernel-fuzz to run (default main)
+#   GKF_TORCH_INDEX  PyTorch wheel index; match it to the pod's CUDA driver
 set -u
 
 WORK=${GKF_WORK:-/workspace/gkf}
@@ -40,7 +41,7 @@ echo "gpu-kernel-fuzz $(git rev-parse HEAD)" | tee "$OUT/version"
 # One PyTorch and Triton for every project; each project gets its own venv on
 # top of it, so their installs cannot conflict.
 python3 -m pip install -q -U pip
-python3 -m pip install -q -U torch triton
+python3 -m pip install -q -U torch triton --index-url "${GKF_TORCH_INDEX:-https://download.pytorch.org/whl/cu128}"
 python3 -c "import torch, triton; print('torch', torch.__version__, 'triton', triton.__version__, torch.cuda.get_device_name())"
 
 PROJECTS=${GKF_PROJECTS:-$(ls projects | grep -v '^example-softmax$')}
