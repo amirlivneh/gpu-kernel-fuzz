@@ -155,10 +155,32 @@ def cmd_run(args) -> int:
             import multiprocessing
             from concurrent.futures import ProcessPoolExecutor
 
-            with ProcessPoolExecutor(max_workers=jobs, mp_context=multiprocessing.get_context("spawn")) as pool:
-                futures = [pool.submit(_fuzz_one, t.name, fuzz_args) for t in targets]
-                for fut in futures:
-                    yield fut.result()
+            from concurrent.futures import TimeoutError as FutureTimeout
+
+            from .runner import TargetResult
+
+            # A case can hang inside one kernel launch or compile (seen on GPU),
+            # where no deadline check runs. Past the budget plus a grace period,
+            # such a target is reported as unfinished and its worker is killed,
+            # so it cannot hold up the report of every other target.
+            grace = float(os.environ.get("GKF_HANG_GRACE_SECONDS", max(300.0, 0.1 * (args.total_seconds or 0))))
+            hard_stop = deadline + grace if deadline else None
+            pool = ProcessPoolExecutor(max_workers=jobs, mp_context=multiprocessing.get_context("spawn"))
+            hung = False
+            try:
+                futures = [(t.name, pool.submit(_fuzz_one, t.name, fuzz_args)) for t in targets]
+                for name, fut in futures:
+                    try:
+                        yield fut.result(timeout=None if hard_stop is None else max(1.0, hard_stop - time.time()))
+                    except FutureTimeout:
+                        hung = True
+                        print(f"  {name}: did not finish {hard_stop - deadline:.0f}s after the time budget; killed")
+                        yield TargetResult(target=name, error="did not finish within the time budget (hang or very slow case)")
+            finally:
+                if hung:
+                    for proc in list(getattr(pool, "_processes", {}).values()):
+                        proc.kill()
+                pool.shutdown(wait=not hung, cancel_futures=True)
     results = []
     for r in run_all():
         print(

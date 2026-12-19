@@ -252,3 +252,41 @@ def test_same_value_stores_are_benign_with_mixed_dtypes():
         with memcheck.watch() as violations:
             shared_store[(2,)](half, single, torch.tensor(vals))
         assert [v.kind for v in violations] == ["data_race"] * races
+
+
+def test_hung_target_is_killed_and_reported(tmp_path, monkeypatch, capsys):
+    import json
+
+    from gpu_kernel_fuzz import cli
+
+    proj = tmp_path / "hang"
+    proj.mkdir()
+    (proj / "project.yaml").write_text(
+        "name: hang\nrepo: ''\nlanguage: triton\nrequires_gpu: false\ninstall: []\ntargets: targets.py\n"
+    )
+    (proj / "targets.py").write_text(
+        "import time\n"
+        "import torch\n"
+        "from gpu_kernel_fuzz import Dim, Target, Tensor\n"
+        "def hang(x):\n"
+        "    time.sleep(3600)\n"
+        "def ok(x):\n"
+        "    return x * 2\n"
+        "def ref(x):\n"
+        "    return x * 2\n"
+        "TARGETS = [\n"
+        "    Target('hang', hang, ref, [Tensor('x', ('N',))], {'N': Dim(min=1, max=8)}),\n"
+        "    Target('ok', ok, ref, [Tensor('x', ('N',))], {'N': Dim(min=1, max=8)}),\n"
+        "]\n"
+    )
+    monkeypatch.setenv("GKF_HANG_GRACE_SECONDS", "3")
+    out = tmp_path / "out"
+    code = cli.main([
+        "run", str(proj), "--device", "cpu", "--total-seconds", "4", "--jobs", "2",
+        "--iterations", "1000000", "--out", str(out), "--no-repro-run",
+    ])
+    assert code == 2  # a target that could not finish counts as a setup error
+    assert "hang: did not finish" in capsys.readouterr().out
+    report = json.loads((out / "findings.json").read_text())
+    errors = {t["target"]: t.get("error") for t in report["targets"]}
+    assert errors["hang"] and not errors["ok"]
