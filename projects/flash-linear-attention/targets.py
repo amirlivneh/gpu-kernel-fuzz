@@ -1138,8 +1138,51 @@ def attn_parallel(q, k, v, g, sink_bias, use_gate, use_sink_bias, window_size, s
     )
 
 
+def _naive_parallel_attn_same_dtype(q, k, v, scale, window_size, g, sink_bias):
+    """fla's naive_parallel_attn, with the gate cumsum kept in the input dtype.
+
+    The naive reference takes g.float(), so with a gate its scores are float32
+    and its last einsum fails on float16 or bfloat16 v. Without this, the
+    oracle had no same-dtype reference error for gated cases, and the
+    standalone repro crashed on its "PyTorch bfloat16" line (issue 116).
+    """
+    B, T, HQ, K = q.shape
+    H = k.shape[2]
+    G = HQ // H
+    scale = K**-0.5 if scale is None else scale
+    scores = torch.einsum("bqhgd,bkhd->bhgqk", q.reshape(B, T, H, G, K), k) * scale
+    row = torch.arange(T, device=q.device)[:, None]
+    col = torch.arange(T, device=q.device)[None, :]
+    mask = col > row
+    if window_size is not None:
+        mask = mask | (row - col >= window_size)
+    scores = scores.masked_fill(mask, float("-inf"))
+    g_cumsum = g.cumsum(1).reshape(B, T, H, G).permute(0, 2, 3, 1)
+    scores = scores + (g_cumsum[..., :, None] - g_cumsum[..., None, :])
+    if sink_bias is None:
+        o = torch.einsum("bhgqk,bkhd->bqhgd", F.softmax(scores, dim=-1), v)
+        return o.reshape(B, T, HQ, -1)
+    sink = sink_bias.reshape(H, G)[None, :, :, None]
+    max_logits = torch.maximum(scores.max(dim=-1).values, sink)
+    probs = torch.exp(scores - max_logits[..., None])
+    denom = probs.sum(dim=-1) + torch.exp(sink - max_logits)
+    o = torch.einsum("bhgqk,bkhd->bqhgd", probs, v)
+    return (o / denom.permute(0, 3, 1, 2)[..., None]).reshape(B, T, HQ, -1)
+
+
 def attn_parallel_ref(q, k, v, g, sink_bias, use_gate, use_sink_bias, window_size, scale, varlen, split_seed):
     def step(q, k, v, g, h):
+        if use_gate and q.dtype in (torch.float16, torch.bfloat16):
+            # PyTorch in the case dtype, for the oracle's same-dtype error.
+            # The kernel stores o in the input dtype and its backward forms
+            # delta = sum(o * do) from that rounded o. When v is nearly
+            # constant, do . v - delta cancels to under 1% of its terms, so
+            # one ulp of o moves dg by tens of percent (issue 116). PyTorch's
+            # own bfloat16 autograd loses the same digits.
+            o = _naive_parallel_attn_same_dtype(
+                q, k, v, scale, window_size, g, sink_bias if use_sink_bias else None
+            )
+            return o, None
         o, _ = naive_parallel_attn(
             q, k, v,
             scale=scale,
