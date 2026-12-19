@@ -47,7 +47,8 @@ echo "gpu-kernel-fuzz $(git rev-parse HEAD)" | tee "$OUT/version"
 # One PyTorch and Triton for every project; each project gets its own venv on
 # top of it, so their installs cannot conflict.
 python3 -m pip install -q -U pip
-python3 -m pip install -q -U torch triton --index-url "${GKF_TORCH_INDEX:-https://download.pytorch.org/whl/cu128}"
+# torchvision and torchaudio must match torch, or importing transformers fails.
+python3 -m pip install -q -U torch torchvision torchaudio triton --index-url "${GKF_TORCH_INDEX:-https://download.pytorch.org/whl/cu128}"
 python3 -c "import torch, triton; print('torch', torch.__version__, 'triton', triton.__version__, torch.cuda.get_device_name())"
 
 PROJECTS=${GKF_PROJECTS:-$(ls projects | grep -v '^example-softmax$')}
