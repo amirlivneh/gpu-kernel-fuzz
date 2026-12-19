@@ -966,6 +966,18 @@ def attn_res(V, w_query, w_norm, eps):
 
 
 def attn_res_ref(V, w_query, w_norm, eps):
+    if V.dtype in (torch.float16, torch.bfloat16):
+        # Liger's precision for fp16/bf16, as in its own test reference: the
+        # normalized keys are rounded to the input dtype, everything else is
+        # float32. With large weights the scores reach hundreds, so that one
+        # rounding moves them by about 1 and a near-tie softmax weight by up to
+        # e times (issue 191). PyTorch's all-bf16 math rounds at other points,
+        # so its error is no measure of what this kernel can achieve. The exact
+        # float64 reference is unchanged.
+        Vf = V.float()
+        k = (Vf * torch.rsqrt(Vf.pow(2).mean(-1, keepdim=True) + eps)).to(V.dtype) * w_norm
+        alpha = torch.softmax((k.float() * w_query.float()).sum(-1), dim=0)
+        return (alpha[..., None] * Vf).sum(0).to(V.dtype)
     r = V * torch.rsqrt(V.pow(2).mean(-1, keepdim=True) + eps) * w_norm
     alpha = torch.softmax((r * w_query).sum(-1), dim=0)
     return (alpha[..., None] * V).sum(0)
