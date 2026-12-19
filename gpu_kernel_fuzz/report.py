@@ -26,7 +26,11 @@ def write_reports(
     inv = None
     if roots:
         launched = {k for r in results for k in r.launched_kernels}
-        inv = inventory.summarize(roots, launched, load_meta(project.path).get("kernels"))
+        hits: dict[str, set] = {}
+        for r in results:
+            for k, lines in r.kernel_line_hits.items():
+                hits.setdefault(k, set()).update(lines)
+        inv = inventory.summarize(roots, launched, load_meta(project.path).get("kernels"), hits)
     data = {
         "project": project.name,
         "repo": project.repo,
@@ -51,6 +55,7 @@ def write_reports(
                 "interpreter_coverage": r.interpreter_coverage,
                 "unlaunched_kernels": r.unlaunched_kernels,
                 "launched_kernels": r.launched_kernels,
+                "kernel_line_hits": r.kernel_line_hits,
                 "size_dictionary": r.size_dictionary,
                 "settings_coverage": r.settings_coverage(),
                 "findings": [
@@ -141,6 +146,28 @@ def _inventory_lines(inv: dict | None) -> list[str]:
         lines.append(f"- `{path}` ({len(names)}): {shown}")
     if len(inv["never_run"]) > 40:
         lines.append(f"- and {len(inv['never_run']) - 40} more files")
+    lines.append("")
+    return lines + _line_coverage_lines(inv.get("line_coverage") or {})
+
+
+def _line_coverage_lines(cov: dict) -> list[str]:
+    """Per kernel that ran: how many of its statement lines ran, least covered first."""
+    cov = {k: v for k, v in cov.items() if v[1]}
+    if not cov:
+        return []
+    run, total = sum(v[0] for v in cov.values()), sum(v[1] for v in cov.values())
+    rows = sorted(cov.items(), key=lambda kv: (kv[1][0] / kv[1][1], -kv[1][1], kv[0]))
+    lines = [
+        f"Kernel line coverage: {run} of {total} statement lines ({100 * run / total:.0f}%) of the "
+        f"{len(cov)} kernels that ran. Least covered first (lines never run are branches no case took):",
+        "",
+        "| Kernel | Lines run | % |",
+        "|---|---|---|",
+    ]
+    for key, (n, m) in rows[:40]:
+        lines.append(f"| `{key}` | {n} / {m} | {100 * n / m:.0f} |")
+    if len(rows) > 40:
+        lines.append(f"| and {len(rows) - 40} more | | |")
     return lines + [""]
 
 

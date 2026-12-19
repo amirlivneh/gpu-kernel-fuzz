@@ -232,6 +232,10 @@ def cmd_run(args) -> int:
         inv = json.loads(json_path.read_text()).get("inventory")
         if inv and inv["total"]:
             print(f"kernel inventory: {inv['ran']} of {inv['total']} Triton kernels ran ({100 * inv['ran'] / inv['total']:.0f}%)")
+            lines = [v for v in (inv.get("line_coverage") or {}).values() if v[1]]
+            if lines:
+                run, all_lines = sum(v[0] for v in lines), sum(v[1] for v in lines)
+                print(f"kernel lines: {run} of {all_lines} statement lines of the kernels that ran ({100 * run / all_lines:.0f}%)")
     except (OSError, ValueError, KeyError):
         pass
     print(f"{total} finding(s). Report: {md_path}")

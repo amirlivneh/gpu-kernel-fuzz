@@ -78,6 +78,8 @@ class TargetResult:
     # target launched kernels from, and the kernels that ran.
     kernel_roots: list[str] = field(default_factory=list)
     launched_kernels: list[str] = field(default_factory=list)
+    # Kernel lines that ran, per inventory id (for line coverage per kernel).
+    kernel_line_hits: dict = field(default_factory=dict)
     # Integers the kernels use (block and chunk sizes) that sizes were aimed at.
     size_dictionary: list[int] = field(default_factory=list)
     # Settings coverage: how often each parameter value and each autotune
@@ -316,6 +318,7 @@ def fuzz_target(
         result.size_dictionary = tracer.sizes()
         result.kernel_roots = tracer.kernel_roots()
         result.launched_kernels = inventory.launched_ids(tracer.launched, result.kernel_roots)
+        result.kernel_line_hits = inventory.kernel_line_hits(cov.kernel_line_hits(seen), result.kernel_roots)
     result.corpus_added = corpus.added
     corpus.save()
     result.seconds = time.monotonic() - start

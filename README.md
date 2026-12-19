@@ -26,7 +26,8 @@ against every new upstream commit.
 Memory checks, restricted input domains, backward and quantized-kernel oracles: [docs/checks.md](docs/checks.md).
 
 Each report also has a kernel inventory: how many of the upstream project's
-`@triton.jit` kernels a case ran, and which ones no target reaches yet.
+`@triton.jit` kernels a case ran, which ones no target reaches yet, and the
+share of each kernel's lines that ran (CPU runs).
 
 ## Projects
 

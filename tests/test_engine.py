@@ -184,6 +184,29 @@ def test_inventory_counts_triton_kernels_only(tmp_path):
     assert len(inventory.scan([str(pkg)])) == 4
 
 
+
+def test_kernel_line_coverage_counts_statement_lines(tmp_path):
+    from gpu_kernel_fuzz import inventory
+
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    src = (
+        "import triton\n\n"
+        "@triton.jit\n"
+        "def k(x, FLAG: tl.constexpr):\n"  # line 4
+        '    """Doc."""\n'
+        "    y = x + 1\n"  # 6
+        "    if FLAG:\n"  # 7
+        "        y = y * 2\n"  # 8
+        "    return y\n"  # 9
+    )
+    (pkg / "ops.py").write_text(src)
+    path = str(pkg / "ops.py")
+    hits = inventory.kernel_line_hits({path: {6, 7, 9, 42}}, [str(pkg)])
+    assert hits == {"pkg/ops.py:k": [6, 7, 9]}
+    inv = inventory.summarize([str(pkg)], ["pkg/ops.py:k"], line_hits=hits)
+    assert inv["line_coverage"] == {"pkg/ops.py:k": [3, 4]}
+
 def test_loud_layout_rejection_is_not_a_finding():
     from gpu_kernel_fuzz.oracle import _rejects_layout
 

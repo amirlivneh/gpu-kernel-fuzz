@@ -396,6 +396,15 @@ class CoverageTracer:
         return sorted(f"{os.path.basename(f)}:{n}" for f, n in defined - launched)
 
 
+def kernel_line_hits(features: set) -> dict[str, set[int]]:
+    """Kernel source lines that ran, per file."""
+    out: dict[str, set[int]] = {}
+    for f in features:
+        if f[0] == "arc" and f[1] == "kernel" and f[3][1] > 0:
+            out.setdefault(f[2], set()).add(f[3][1])
+    return out
+
+
 def summarize(features: set) -> dict[str, int]:
     kernel_lines = {(f[2], f[3][1]) for f in features if f[0] == "arc" and f[1] == "kernel"}
     host_lines = {(f[2], f[3][1]) for f in features if f[0] == "arc" and f[1] == "host"}

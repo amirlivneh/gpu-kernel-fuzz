@@ -68,6 +68,13 @@ targets launch from and marks the ones a case ran ("23 of 104 kernels ran").
 The never-run list is the to-do list for new targets. `project.yaml` can
 exclude paths or add roots: `kernels: {exclude: ["_ascend"], roots: [...]}`.
 
+Under the CPU interpreter the report also gives each kernel that ran its
+line coverage: how many of its statement lines any case ran, least covered
+first. A kernel at 60% has branches (a constexpr flag, a tail loop, a
+varlen path) that no case took, which is where a new setting or size helps.
+`findings.json` keeps the lines each target ran (`kernel_line_hits`) and
+the merged counts (`inventory.line_coverage`).
+
 ## Backward passes
 
 A target declared with `backward=True` gets a second target,
