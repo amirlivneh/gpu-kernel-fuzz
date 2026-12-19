@@ -36,7 +36,7 @@ More gaps, patched the same way:
    overflow 448 into 256 instead of saturating, turn NaN into 384 and flush
    values just above half the smallest subnormal to zero. Quantization
    kernels land on 448 exactly, so this alone made correct kernels look badly
-   wrong (downcasts: _patch_float_downcast; decoding: _patch_float8_upcast).
+   wrong (downcasts: _patch_float_downcast; decoding: _patch_float_upcast).
    ``tl.fma`` and ``tl.atomic_add`` on bf16 operate on the raw uint16 bits,
    and an fp16 ``tl.atomic_add`` whose sum overflows raises OverflowError
    instead of storing inf (patched with the other bf16 fixes below).
@@ -479,24 +479,33 @@ def _patch_driver() -> None:
     torch_triton.has_triton = lambda: True
 
 
-def _patch_float8_upcast() -> None:
-    """Decode float8 (e4m3fn, e5m2) with PyTorch: NaN stays NaN, subnormals exact.
+def _patch_float_upcast() -> None:
+    """Widen floats with PyTorch: NaN stays NaN, subnormals exact.
 
+    The interpreter's _convert_float decodes float8 NaN as 384, and decodes
+    bfloat16 subnormals wrongly (6.06e-39 became 3.67e-40). An fla attention
+    kernel whose weights were bfloat16 subnormals then looked 11 times off.
     Downcasts are handled by _patch_float_downcast.
     """
     import triton.language as tl
     from triton.runtime import interpreter
 
     original = interpreter._convert_float
-    fp8 = {tl.float8e4nv: torch.float8_e4m3fn, tl.float8e5: torch.float8_e5m2}
-    wide = {tl.float32: torch.float32, tl.float16: torch.float16, tl.bfloat16: torch.bfloat16}
-    bits = {torch.float32: torch.int32, torch.float16: torch.int16, torch.bfloat16: torch.int16}
+    torch_dtypes = {
+        tl.float8e4nv: torch.float8_e4m3fn,
+        tl.float8e5: torch.float8_e5m2,
+        tl.bfloat16: torch.bfloat16,
+        tl.float16: torch.float16,
+        tl.float32: torch.float32,
+    }
+    bits = {8: torch.uint8, 16: torch.int16, 32: torch.int32}
 
     def convert_float(input, input_dtype, output_dtype, rounding_mode):
-        if input_dtype in fp8 and output_dtype in wide:
-            raw = torch.from_numpy(np.ascontiguousarray(input).copy()).view(torch.uint8)
-            out = raw.view(fp8[input_dtype]).to(wide[output_dtype]).view(bits[wide[output_dtype]]).numpy()
-            return out.view(getattr(np, f"uint{output_dtype.primitive_bitwidth}")).reshape(input.shape)
+        src, dst = torch_dtypes.get(input_dtype), torch_dtypes.get(output_dtype)
+        if src is not None and dst is not None and torch.finfo(dst).bits > torch.finfo(src).bits:
+            raw = torch.from_numpy(np.ascontiguousarray(input).copy()).view(bits[input_dtype.primitive_bitwidth])
+            out = raw.view(src).to(dst).view(bits[output_dtype.primitive_bitwidth]).numpy()
+            return out.view(getattr(np, f"uint{output_dtype.primitive_bitwidth}")).reshape(np.shape(input))
         return original(input, input_dtype, output_dtype, rounding_mode)
 
     interpreter._convert_float = convert_float
@@ -1000,7 +1009,7 @@ def install() -> bool:
         _patch_float_args()
         _patch_bfloat16_math()
         _patch_float_downcast()
-        _patch_float8_upcast()
+        _patch_float_upcast()
         _patch_range()
         _patch_builtin_range()
         _patch_comparison_dtype()

@@ -84,11 +84,16 @@ def test_float8_casts_round_and_saturate_like_the_gpu(dtype):
     torch.testing.assert_close(back, y.float(), equal_nan=True, rtol=0, atol=0)
 
 
-def test_float32_to_bfloat16_rounds_to_nearest_even():
-    x = torch.tensor([1.0 + 2.0**-8 + 2.0**-12, 1.0 + 2.0**-9, -3.14159, 1e-3] * 4)
-    y = torch.empty(16, dtype=torch.bfloat16)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_half_casts_round_to_nearest_even_and_widen_subnormals(dtype):
+    tiny = torch.finfo(dtype).smallest_normal
+    x = torch.tensor([1.0 + 2.0**-8 + 2.0**-12, 1.0 + 2.0**-9, -3.14159, 1e-3, tiny / 2, -tiny / 3, 0.0, tiny] * 2)
+    y = torch.empty(16, dtype=dtype)
     _cast_kernel[(1,)](x, y, 16)
-    torch.testing.assert_close(y, x.bfloat16(), rtol=0, atol=0)
+    torch.testing.assert_close(y, x.to(dtype), rtol=0, atol=0)
+    back = torch.empty(16)
+    _cast_kernel[(1,)](y, back, 16)
+    torch.testing.assert_close(back, y.float(), rtol=0, atol=0)
 
 
 @triton.jit
