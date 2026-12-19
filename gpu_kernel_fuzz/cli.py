@@ -180,15 +180,37 @@ def cmd_run(args) -> int:
         if device != "cuda" or not sanitize.available():
             print("  skipping sanitizer: needs CUDA and compute-sanitizer on PATH", file=sys.stderr)
         else:
+            # Each replay is a fresh process under compute-sanitizer, often a
+            # minute or more, so --sanitize-seconds bounds the phase: findings
+            # first, then one sampled passing case per target in turn.
+            stop = time.time() + args.sanitize_seconds if args.sanitize_seconds else None
+            skipped = 0
+
+            def out_of_time() -> bool:
+                return stop is not None and time.time() >= stop
+
             for r in results:
                 for f in r.findings:
+                    if out_of_time():
+                        skipped += 1
+                        continue
                     f.sanitizer = sanitize.replay_under_sanitizer(str(project.path), f.case) or None
-                for case in r.passing_sample:
+            samples = [list(r.passing_sample) for r in results]
+            for i in range(max((len(x) for x in samples), default=0)):
+                for r, cases in zip(results, samples):
+                    if i >= len(cases):
+                        continue
+                    if out_of_time():
+                        skipped += 1
+                        continue
+                    case = cases[i]
                     for tool in ("memcheck", "racecheck", "initcheck"):
                         report = sanitize.replay_under_sanitizer(str(project.path), case, tool)
                         if report:
                             r.findings.append(Finding(r.target, f"sanitizer:{tool}", case, case, report, sanitizer=report))
                             print(f"  [{r.target}] sanitizer:{tool} dims={case.dims}")
+            if skipped:
+                print(f"  sanitizer: {skipped} case(s) not replayed (--sanitize-seconds ran out)")
 
     meta = load_meta(args.project)
     bug_report = meta.get("bug_report") or {}
@@ -299,6 +321,7 @@ def main(argv=None) -> int:
         help="corpus feedback: interpreter code coverage (CPU only) or input class; auto picks interpreter on CPU",
     )
     p_run.add_argument("--sanitize", action="store_true", help="replay findings and sampled passing cases under compute-sanitizer")
+    p_run.add_argument("--sanitize-seconds", type=float, default=None, help="time budget for the --sanitize phase (default: no limit)")
     p_run.add_argument("--no-repro-run", action="store_true", help="write reproducer scripts for findings without running them")
     p_run.set_defaults(func=cmd_run)
 

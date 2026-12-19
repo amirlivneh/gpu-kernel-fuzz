@@ -15,6 +15,7 @@
 #   GKF_REF        branch or commit of gpu-kernel-fuzz to run (default main)
 #   GKF_MAX_SECONDS  stop the pod (runpodctl) this long after start, as a
 #                    spending cap; reports not fetched by then are lost
+#   GKF_SANITIZE_SECONDS  compute-sanitizer time per project (default 240)
 #   GKF_TORCH_INDEX  PyTorch wheel index; match it to the pod's CUDA driver
 set -u
 
@@ -74,7 +75,7 @@ for p in $PROJECTS; do
     --iterations 100000000 \
     --seed 1 \
     --upstream-commit "$sha" \
-    --sanitize --allow-skip
+    --sanitize --sanitize-seconds "${GKF_SANITIZE_SECONDS:-240}" --allow-skip
   echo "$p finished (exit $?) $(date -u +%H:%M:%S)" >> "$OUT/progress"
   deactivate
 done
