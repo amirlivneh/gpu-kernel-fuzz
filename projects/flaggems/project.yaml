@@ -2,11 +2,14 @@ name: flaggems
 repo: https://github.com/FlagOpen/FlagGems
 branch: master
 language: triton
-# FlagGems detects the accelerator vendor at import time, so it needs a GPU
-# runner. On CPU runners this project is skipped.
-requires_gpu: true
+# FlagGems detects the accelerator vendor at import time. On CPU it runs in
+# Triton's interpreter as the "arm" (CPU) vendor; interpreter_compat makes
+# its kernel wrappers work there.
+requires_gpu: false
 install:
   - pip install --no-deps "git+https://github.com/FlagOpen/FlagGems@{commit}"
+  # Imported by flag_gems at import time.
+  - pip install packaging "sqlalchemy<2.1"
 targets: targets.py
 # Issue layout. The upstream bug report template
 # (.github/ISSUE_TEMPLATE/bug-report.yml) has one "Describe the bug" field
@@ -17,3 +20,7 @@ bug_report:
     reproduce: Sample code to reproduce
     expected: Expected behavior
     environment: Environment
+# Vendor backends (runtime/backend/_<vendor>) hold kernels for other
+# accelerators; the generic ops under flag_gems/ops are what runs here.
+kernels:
+  exclude: ["flag_gems/runtime/backend/"]

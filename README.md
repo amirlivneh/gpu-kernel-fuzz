@@ -35,7 +35,7 @@ Each report also has a kernel inventory: how many of the upstream project's
 | `liger-kernel` | [linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel) | yes |
 | `unsloth` | [unslothai/unsloth](https://github.com/unslothai/unsloth) | yes |
 | `flash-linear-attention` | [fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention) | yes |
-| `flaggems` | [FlagOpen/FlagGems](https://github.com/FlagOpen/FlagGems) | GPU only |
+| `flaggems` | [FlagOpen/FlagGems](https://github.com/FlagOpen/FlagGems) | yes |
 | `vllm` | [vllm-project/vllm](https://github.com/vllm-project/vllm) | yes |
 | `sglang` | [sgl-project/sglang](https://github.com/sgl-project/sglang) | yes |
 | `torchao` | [pytorch/ao](https://github.com/pytorch/ao) | yes |

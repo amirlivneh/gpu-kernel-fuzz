@@ -70,6 +70,13 @@ def _tensor_span(t) -> Optional[tuple[int, int]]:
         base = t.data_ptr()
         if t.numel() == 0:
             return base, base
+        if any(st == 0 and n > 1 for n, st in zip(t.shape, t.stride())) and hasattr(t, "untyped_storage"):
+            # A stride-0 view (expand, or FlagGems' restride_dim for gather
+            # and scatter) is a base pointer, not the memory the kernel may
+            # touch: the kernel adds its own offsets along that dim. Allow
+            # the whole storage.
+            storage = t.untyped_storage()
+            return storage.data_ptr(), storage.data_ptr() + storage.nbytes()
         lo = hi = 0
         for n, s in zip(t.shape, t.stride()):
             step = (n - 1) * s * itemsize

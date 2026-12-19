@@ -153,7 +153,18 @@ _LIBDEVICE = {
     "j1": torch.special.bessel_j1,
     "y0": torch.special.bessel_y0,
     "y1": torch.special.bessel_y1,
+    "ldexp": lambda x, e: torch.ldexp(x, e.to(x.dtype)),
+    "nextafter": torch.nextafter,
+    "div_rz": lambda a, b: torch.div(a, b),
+    # classification: these return int32 (0 or 1) in libdevice
+    "isnan": lambda x: torch.isnan(x).to(torch.int32),
+    "isinf": lambda x: torch.isinf(x).to(torch.int32),
+    "isfinited": lambda x: torch.isfinite(x).to(torch.int32),
+    "finitef": lambda x: torch.isfinite(x).to(torch.int32),
+    "signbit": lambda x: torch.signbit(x).to(torch.int32),
 }
+# Functions whose result is an integer, whatever the argument's dtype.
+_LIBDEVICE_INT32 = {"isnan", "isinf", "isfinited", "finitef", "signbit"}
 
 
 def _libdevice_op(name, fn):
@@ -170,9 +181,11 @@ def _libdevice_op(name, fn):
         torch_args = [
             torch.from_numpy(np.ascontiguousarray(a.handle.data)) if isinstance(a, tl.tensor) else a for a in args
         ]
+        elem_ty = tl.int32 if name in _LIBDEVICE_INT32 else tensors[0].dtype
+        if name in _LIBDEVICE_INT32:
+            np_dtype = np.int32
         out = fn(*torch_args).numpy().astype(np_dtype, copy=False)
         out = np.broadcast_to(out, shape_ref.handle.data.shape).copy()
-        elem_ty = tensors[0].dtype
         ty = shape_ref.type
         res_ty = ty.with_element_ty(elem_ty) if ty.is_block() else elem_ty
         return tl.tensor(TensorHandle(out, elem_ty), res_ty)
@@ -211,7 +224,9 @@ def _patch_libdevice() -> None:
                 continue
             if name in _LIBDEVICE:
                 setattr(mod, name, _libdevice_op(name, _LIBDEVICE[name]))
-            elif getattr(member, "__triton_builtin__", False):
+            elif getattr(member, "__triton_builtin__", False) or member.__module__ == mod.__name__:
+                # Stubs without an implementation here return None, which
+                # surfaces far from the call ("cannot convert None to tensor").
                 setattr(mod, name, _unsupported(name))
 
 
@@ -565,6 +580,11 @@ def _patch_builtin_aliases() -> None:
     original = interpreter._patch_lang
 
     def patch_lang(fn):
+        if not any(v is tl or v is tl.core for v in fn.__globals__.values()):
+            # A jit function whose module never imports triton.language
+            # (FlagGems' `@triton.jit def copy_func(x): return x`) compiles
+            # fine but trips the interpreter's "must be visible" check.
+            fn.__globals__["_gkf_triton_language"] = tl
         scope = original(fn)
         module = sys.modules.get(getattr(fn, "__module__", None) or "")
         if module is not None and getattr(module, "__dict__", None) is fn.__globals__:
@@ -721,6 +741,255 @@ def _patch_nested_calls() -> None:
     interpreter._patch_lang = patch_lang
 
 
+# --- FlagGems ------------------------------------------------------------------
+# FlagGems wraps its kernels in its own launcher (LibEntry), tuner (LibTuner)
+# and code generator (pointwise_dynamic). All three expect real JITFunction
+# objects: they read .cache_key, .params and .arg_names, compile through
+# JITFunction.run and cache the compiled binaries. Under the interpreter,
+# triton.jit returns an InterpretedFunction instead, so `import flag_gems`
+# failed. It also picks a vendor by probing for a GPU, and finds none.
+
+
+def _patch_bool_ops() -> None:
+    """Make `and`/`or` on tensors elementwise, as the compiler does.
+
+    Triton compiles `mask = row_mask and col_mask` to logical_and of the two
+    tensors (with a deprecation warning). The interpreter runs Python's own
+    `and`, which tests the truth of the whole first tensor and returns one of
+    the operands, so the other mask is silently dropped (FlagGems' amax and
+    argmin kernels then load past the end of their input, but only here).
+    Operands that are not tensors short-circuit as in the compiler.
+    """
+    import ast
+
+    import triton.language as tl
+    from triton.runtime import interpreter
+
+    def boolop(op, *operands):
+        tensors = []
+        value = None
+        for thunk in operands:
+            value = thunk()
+            if isinstance(value, tl.tensor):
+                tensors.append(value)
+                continue
+            if op == "and" and not value:
+                return value
+            if op == "or" and value:
+                return value
+        if not tensors:
+            return value
+        result = tensors[0]
+        for t in tensors[1:]:
+            result = result.logical_and(t) if op == "and" else result.logical_or(t)
+        return result
+
+    def visit_BoolOp(self, node):
+        node = self.generic_visit(node)
+        op = "and" if isinstance(node.op, ast.And) else "or"
+        thunks = [
+            ast.Lambda(
+                args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
+                body=value,
+            )
+            for value in node.values
+        ]
+        call = ast.Call(
+            func=ast.Name(id="_gkf_boolop", ctx=ast.Load()), args=[ast.Constant(value=op), *thunks], keywords=[]
+        )
+        return ast.copy_location(call, node)
+
+    interpreter._gkf_boolop = boolop
+    interpreter.ASTTransformer.visit_BoolOp = visit_BoolOp
+
+
+def _in_flag_gems_file(filename: str) -> bool:
+    return f"{os.sep}flag_gems{os.sep}" in filename or f"{os.sep}.flaggems{os.sep}" in filename
+
+
+def _is_flag_gems(fn) -> bool:
+    module = getattr(fn, "__module__", "") or ""
+    filename = getattr(getattr(fn, "__code__", None), "co_filename", "") or ""
+    return (
+        module.startswith(("flag_gems", "_gen_module_"))
+        or f"{os.sep}flag_gems{os.sep}" in filename
+        or f"{os.sep}.flaggems{os.sep}" in filename
+    )
+
+
+def _patch_flag_gems() -> None:
+    import importlib.abc
+    import importlib.util
+    import sys
+
+    import triton
+    from triton.runtime import interpreter
+    from triton.runtime import jit as jit_module
+    from triton.runtime.interpreter import InterpretedFunction
+    from triton.runtime.jit import JITFunction
+
+    # The "arm" vendor is FlagGems' CPU backend: it detects no device and
+    # uses the generic ops. Targets call flag_gems.ops directly, so the
+    # vendor's own op registry does not change which kernels run.
+    if not torch.cuda.is_available():
+        os.environ.setdefault("GEMS_VENDOR", "arm")
+
+    class InterpretedJITFunction(InterpretedFunction, JITFunction):
+        """A JITFunction (for FlagGems' wrappers) whose launches run in the interpreter."""
+
+        __name__ = None  # InterpretedFunction's read-only property; JITFunction sets it
+
+        def __init__(self, fn, **kwargs):
+            JITFunction.__init__(self, fn, **kwargs)
+            InterpretedFunction.__init__(self, fn, **kwargs)
+
+        @property
+        def cache_key(self):
+            # JITFunction's key walks the callees, which are InterpretedFunctions here.
+            import hashlib
+
+            return hashlib.sha256((self._fn_name + self.src).encode()).hexdigest()
+
+        run = InterpretedFunction.run
+        __call__ = InterpretedFunction.__call__
+
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: self.run(*args, grid=grid, warmup=False, **kwargs)
+
+    original_jit = triton.jit
+    if getattr(original_jit, "_gkf_flag_gems", False):
+        return
+
+    # Compiled kernels see `x.type.element_ty` as a constexpr, so FlagGems
+    # reads `.value` from it; the interpreter hands over the dtype itself.
+    if not hasattr(triton.language.dtype, "value"):
+        triton.language.dtype.value = property(lambda self: self)
+
+    def jit(fn=None, **kwargs):
+        def decorator(f):
+            if _is_flag_gems(f):
+                return InterpretedJITFunction(f, **kwargs)
+            return original_jit(f, **kwargs)
+
+        return decorator(fn) if fn is not None else decorator
+
+    jit._gkf_flag_gems = True
+    triton.jit = jit_module.jit = jit
+
+    # pointwise_dynamic hands kernels StridedBuffer views (base tensor, own
+    # shape, strides and offset, possibly negative strides). The kernel only
+    # needs the address; the interpreter only needs a tensor on the same
+    # storage at that address to copy the storage.
+    original_unwrap = interpreter._unwrap_tensor
+
+    def _unwrap_tensor(t):
+        base = getattr(t, "_base", None)
+        if isinstance(base, torch.Tensor) and not isinstance(t, torch.Tensor):
+            itemsize = base.element_size()
+            offset = (t.data_ptr() - base.untyped_storage().data_ptr()) // itemsize
+            return base.new_empty(0).set_(base.untyped_storage(), offset, (1,), (1,))
+        return original_unwrap(t)
+
+    interpreter._unwrap_tensor = _unwrap_tensor
+
+    def patch_libentry(module) -> None:
+        # Launch through the wrapped tuner or kernel each time instead of
+        # caching compiled binaries, and pick configs with the patched
+        # Autotuner.run (stable per-case choice, no benchmarking).
+        from triton.runtime.autotuner import Autotuner
+
+        def tuner_run(self, *args, **kwargs):
+            # LibTuner keeps picks in an on-disk ConfigCache; Autotuner.run
+            # (and gpu_kernel_fuzz.tuning, which re-picks per case) want a dict.
+            if not isinstance(self.cache, dict):
+                self.cache = {}
+            return Autotuner.run(self, *args, **kwargs)
+
+        module.LibEntry.run = lambda self, *args, **kwargs: self.fn.run(*args, **kwargs)
+        module.LibTuner.run = tuner_run
+
+    class _AfterImport(importlib.abc.MetaPathFinder):
+        hooks = {"flag_gems.utils.libentry": patch_libentry}
+
+        def find_spec(self, name, path, target=None):
+            if name not in self.hooks:
+                return None
+            sys.meta_path.remove(self)
+            try:
+                spec = importlib.util.find_spec(name)
+            finally:
+                sys.meta_path.insert(0, self)
+            if spec is None or spec.loader is None:
+                return spec
+            exec_module, hook = spec.loader.exec_module, self.hooks[name]
+
+            def run_and_patch(module):
+                exec_module(module)
+                hook(module)
+
+            spec.loader.exec_module = run_and_patch
+            return spec
+
+    _patch_flag_gems_cuda_queries()
+
+    if "flag_gems.utils.libentry" in sys.modules:
+        patch_libentry(sys.modules["flag_gems.utils.libentry"])
+    else:
+        sys.meta_path.insert(0, _AfterImport())
+
+
+def _patch_flag_gems_cuda_queries() -> None:
+    """Answer FlagGems' torch.cuda device queries when there is no GPU.
+
+    FlagGems' launch heuristics size grids from the SM count
+    (torch.cuda.get_device_properties(...).multi_processor_count) whatever
+    the vendor. Without CUDA these raise "Torch not compiled with CUDA
+    enabled". Calls made from FlagGems code get the same A100 numbers as the
+    stand-in Triton driver above; every other caller gets PyTorch's answer.
+    """
+    import sys
+
+    if torch.cuda.is_available():
+        return
+    props = SimpleNamespace(
+        name="NVIDIA A100-SXM4-80GB (gpu-kernel-fuzz CPU stand-in)",
+        major=8,
+        minor=0,
+        multi_processor_count=108,
+        total_memory=80 * 1024**3,
+        shared_memory_per_block=49152,
+        shared_memory_per_block_optin=166912,
+        shared_memory_per_multiprocessor=167936,
+        max_threads_per_multi_processor=2048,
+        regs_per_multiprocessor=65536,
+        warp_size=32,
+        L2_cache_size=40 * 1024**2,
+        gcnArchName="",
+    )
+    answers = {
+        "current_device": lambda *a, **k: 0,
+        "get_device_properties": lambda *a, **k: props,
+        "get_device_capability": lambda *a, **k: (8, 0),
+        "get_device_name": lambda *a, **k: props.name,
+        "device_count": lambda *a, **k: 1,
+    }
+    for name, answer in answers.items():
+        original = getattr(torch.cuda, name)
+        if getattr(original, "_gkf_flag_gems", False):
+            continue
+
+        def query(*args, _original=original, _answer=answer, **kwargs):
+            frame = sys._getframe(1)
+            caller = frame.f_globals.get("__name__", "")
+            # Vendor modules load under their own names (_nvidia.heuristics_config_utils).
+            if caller.startswith(("flag_gems", "_gen_module_")) or _in_flag_gems_file(frame.f_code.co_filename):
+                return _answer(*args, **kwargs)
+            return _original(*args, **kwargs)
+
+        query._gkf_flag_gems = True
+        setattr(torch.cuda, name, query)
+
+
 def install() -> bool:
     """Patch the interpreter if TRITON_INTERPRET=1. Returns whether it is active."""
     global _installed
@@ -739,5 +1008,7 @@ def install() -> bool:
         _patch_driver()
         _patch_autotune()
         _patch_nested_calls()
+        _patch_bool_ops()
+        _patch_flag_gems()
         _installed = True
     return True

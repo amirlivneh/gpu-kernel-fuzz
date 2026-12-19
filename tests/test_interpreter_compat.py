@@ -253,3 +253,37 @@ def test_bfloat16_dot_and_int8_to_bfloat16_cast():
     _bf16_dot_cast_kernel[(1,)](a, b, q, out, cast, n)
     torch.testing.assert_close(out, a.float() @ b.float(), atol=1e-4, rtol=1e-4)
     assert torch.equal(cast, q.to(torch.bfloat16))
+
+
+@triton.jit
+def _bool_op_kernel(x_ptr, out_ptr, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    rows = tl.arange(0, BLOCK_M)[:, None]
+    cols = tl.arange(0, BLOCK_N)[None, :]
+    # Compiled Triton makes these elementwise; Python's `and`/`or` would keep one operand.
+    mask = rows < M and cols < N
+    either = rows < 1 or cols < 1
+    x = tl.load(x_ptr + rows * BLOCK_N + cols, mask=mask, other=0.0)
+    tl.store(out_ptr + rows * BLOCK_N + cols, tl.where(either, x, x + 100.0), mask=mask)
+
+
+def test_tensor_and_or_are_elementwise():
+    x = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    out = torch.full_like(x, -1.0)
+    _bool_op_kernel[(1,)](x, out, 3, 2, BLOCK_M=4, BLOCK_N=4)
+    want = torch.full_like(x, -1.0)
+    want[:3, :2] = x[:3, :2]
+    want[1:3, 1:2] += 100.0
+    torch.testing.assert_close(out, want)
+
+
+@triton.jit
+def _isnan_kernel(x_ptr, y_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    tl.store(y_ptr + offs, libdevice.isnan(tl.load(x_ptr + offs)))
+
+
+def test_libdevice_classification_returns_int():
+    x = torch.tensor([0.0, float("nan"), float("inf"), -1.0])
+    y = torch.zeros(4, dtype=torch.int32)
+    _isnan_kernel[(1,)](x, y, N=4)
+    assert y.tolist() == [0, 1, 0, 0]
