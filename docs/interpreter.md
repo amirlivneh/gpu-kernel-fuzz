@@ -29,6 +29,22 @@ libdevice functions are
 computed with PyTorch, so the GPU's lower-accuracy `fast_*` variants are not
 modeled.
 
+Two more gaps change results silently. Python's `and`/`or` on tensors
+(`mask = row_mask and col_mask`) keeps only one operand in the interpreter,
+while the compiler makes them elementwise; the shim rewrites them as the
+compiler does. libdevice classification functions (`isnan`, `isinf`,
+`signbit`) return int32, as on the GPU.
+
+FlagGems needs more: its launcher (`LibEntry`), tuner (`LibTuner`) and
+code generator (`pointwise_dynamic`) expect real `JITFunction` objects and
+cache compiled binaries. Under the interpreter, FlagGems' `@triton.jit`
+functions become `JITFunction` objects that launch through the interpreter,
+the launcher and tuner pass each launch straight through, `StridedBuffer`
+arguments are mapped to their storage, and FlagGems' `torch.cuda` SM-count
+queries get the stand-in driver's A100 numbers. FlagGems runs as its CPU
+("arm") vendor; targets call `flag_gems.ops` directly, so the generic ops
+run, with the arm tuning configs.
+
 ## Coverage feedback
 
 With `TRITON_INTERPRET=1`, kernel bodies run as ordinary Python, so the
