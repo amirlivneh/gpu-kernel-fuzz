@@ -149,7 +149,11 @@ were rounding noise, not bugs:
   element (`INPUT_ROUNDING_SAMPLES`, `INPUT_ROUNDING_FACTOR`). A failure
   that remains says how far the inputs' rounding moves the exact answer.
 - **Flushed subnormals.** Differences below the output dtype's smallest
-  normal number pass: GPUs flush subnormal results to zero.
+  normal number pass: GPUs flush subnormal results to zero. A target can
+  also allow for float32 intermediates below that number
+  (`Target.underflow_slack`). fla attn-parallel allows T * max|v| times it:
+  with a sink logit about 89 above every score, every key weight is below
+  it, and the kernel returns 0 where the exact output is 1.25e-38 (issue 113).
 - **Undefined answers.** Inputs are finite, so a NaN exact answer (a mean
   over zero elements, for example) is undefined, and any output passes.
 - **Declared behavior.** A target narrows its value classes or tolerances
@@ -177,3 +181,7 @@ were rounding noise, not bugs:
   float32 step in the saved mean or rstd is a dX error of up to a few percent.
   PyTorch's autograd rounds elsewhere and is off by less in some cases and by
   more in others (issues 3 and 89).
+  The fp16/bf16 fla attn-parallel reference has FlashAttention's backward,
+  as the kernel does: delta = sum(o * do) from the output as stored. With
+  constant v and a sink taking 0.28% of the mass, the output rounds to
+  exactly v in bfloat16, so dq is 0 where the exact one is 0.26 (issue 116).

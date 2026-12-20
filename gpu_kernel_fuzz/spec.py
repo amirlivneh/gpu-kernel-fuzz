@@ -219,6 +219,14 @@ class Target:
     # cancel (attention and recurrent state updates), an element near zero
     # is only as accurate as the largest elements around it.
     atol_scale: Any = None
+    # Optional underflow_slack(**float64 inputs, **params) -> float: extra
+    # absolute error a forward output may have because the kernel's float32
+    # intermediates fall below float32's smallest normal number and flush to
+    # zero (or overflow the reciprocal that would scale them). For example,
+    # attention whose sink logit exceeds every score by more than about 88
+    # gives each key a weight below that number, so a correct kernel may
+    # return 0 for an output of up to T * max|v| times it (issue 113).
+    underflow_slack: Any = None
     # Regular expressions for errors that state a documented limit of the
     # kernel (for example "requires even K and V"). A case that raises one is
     # invalid, not a finding; any other exception still is.

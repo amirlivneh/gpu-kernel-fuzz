@@ -349,6 +349,9 @@ def _check(target: Target, case: Case, device: str, tracer, violations: list) ->
         scales = target.atol_scale(**ref_inputs, **case.params)
     spreads: Optional[list] = None
     same_dtype_errs: Optional[list] = None
+    underflow = None
+    if target.underflow_slack is not None:
+        underflow = torch.tensor(float(target.underflow_slack(**ref_inputs, **case.params)), dtype=torch.float64)
     for i, (out, ref) in enumerate(zip(outs, refs)):
         scale = scales[i] if isinstance(scales, (tuple, list)) else scales
         # An output stored in a lower precision than the case dtype (a
@@ -360,7 +363,7 @@ def _check(target: Target, case: Case, device: str, tracer, violations: list) ->
             # steps of its subnormal spacing.
             fi = torch.finfo(out.dtype)
             scale = max(scale, 8 * fi.smallest_normal * fi.eps / max(atol, o_atol))
-        failure = compare(out, ref, max(atol, o_atol), max(rtol, o_rtol), atol_scale=scale)
+        failure = compare(out, ref, max(atol, o_atol), max(rtol, o_rtol), atol_scale=scale, slack=underflow)
         if failure and failure.kind == "numeric":
             if same_dtype_errs is None:
                 same_dtype_errs = same_dtype_forward_errors(target, case, refs)
@@ -371,7 +374,8 @@ def _check(target: Target, case: Case, device: str, tracer, violations: list) ->
             if spreads is None:
                 spreads = forward_rounding_spread(target, case, ref_inputs, refs) or [None] * len(refs)
             if spreads[i] is not None:
-                failure = compare(out, ref, max(atol, o_atol), max(rtol, o_rtol), atol_scale=scale, slack=spreads[i])
+                slack = spreads[i] if underflow is None else spreads[i] + underflow
+                failure = compare(out, ref, max(atol, o_atol), max(rtol, o_rtol), atol_scale=scale, slack=slack)
                 if failure:
                     failure.detail += _rounding_note(spreads[i])
         if failure:

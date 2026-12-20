@@ -1170,29 +1170,120 @@ def _naive_parallel_attn_same_dtype(q, k, v, scale, window_size, g, sink_bias):
     return (o / denom.permute(0, 3, 1, 2)[..., None]).reshape(B, T, HQ, -1)
 
 
+def _attn_probs(q, k, scale, window_size, g, sink_bias):
+    """Attention probabilities [B, H, G, T, T] and the sink's share [B, H, G, T]
+    (None without a sink), in the dtype of q, as parallel_attn defines them."""
+    B, T, HQ, K = q.shape
+    H = k.shape[2]
+    G = HQ // H
+    scores = torch.einsum("bqhgd,bkhd->bhgqk", q.reshape(B, T, H, G, K), k) * scale
+    row = torch.arange(T, device=q.device)[:, None]
+    col = torch.arange(T, device=q.device)[None, :]
+    mask = col > row
+    if window_size is not None:
+        mask = mask | (row - col >= window_size)
+    if g is not None:
+        g_cumsum = g.cumsum(1).reshape(B, T, H, G).permute(0, 2, 3, 1)
+        scores = scores + (g_cumsum[..., :, None] - g_cumsum[..., None, :])
+    scores = scores.masked_fill(mask, float("-inf"))
+    if sink_bias is None:
+        return F.softmax(scores, dim=-1), None
+    sink = sink_bias.reshape(H, G)[None, :, :, None].to(scores.dtype)
+    max_logits = torch.maximum(scores.max(dim=-1).values, sink)
+    probs = torch.exp(scores - max_logits[..., None])
+    sink_probs = torch.exp(sink - max_logits)
+    denom = probs.sum(dim=-1) + sink_probs
+    return probs / denom[..., None], sink_probs / denom
+
+
+class _FlashAttnGrad(torch.autograd.Function):
+    """forward(q, k, v, g, sink_bias) from `forward`, with the backward that
+    parallel_attn computes: FlashAttention's, which forms
+    delta = sum(o * do) from the output o as stored (in the input dtype),
+    keeps p, dp and ds in float32, and rounds ds and p to the input dtype
+    before its dq, dk and dv matmuls.
+
+    delta stands for sum_j p_j (do . v_j). When the sink takes nearly no
+    mass and v is nearly constant, do . v_j - delta cancels to under 1% of
+    its terms, and one ulp of the stored o moves dq by tens of percent
+    (issue 116: o rounds to exactly v in bfloat16, so the kernel's dq is 0
+    where the exact one is 0.26). PyTorch's own autograd in bfloat16 takes
+    delta from p instead and does not lose those digits, so it is not a
+    fair measure of the rounding this design allows.
+    """
+
+    @staticmethod
+    def forward(ctx, forward, scale, window_size, q, k, v, g, sink_bias):
+        o = forward(q, k, v, g, sink_bias)
+        ctx.scale, ctx.window_size = scale, window_size
+        ctx.save_for_backward(q, k, v, g, sink_bias, o)
+        return o
+
+    @staticmethod
+    def backward(ctx, do):
+        q, k, v, g, sink_bias, o = ctx.saved_tensors
+        dtype = q.dtype
+        B, T, HQ, K = q.shape
+        H, V = k.shape[2], v.shape[-1]
+        G = HQ // H
+
+        def f32(t):
+            return None if t is None else t.float()
+
+        qf, kf, vf, gf, sf = f32(q), f32(k), f32(v), f32(g), f32(sink_bias)
+        p, p_sink = _attn_probs(qf, kf, ctx.scale, ctx.window_size, gf, sf)
+        do5 = do.to(dtype).float().reshape(B, T, H, G, V)
+        delta = (o.to(dtype).float().reshape(B, T, H, G, V) * do5).sum(-1).permute(0, 2, 3, 1)
+        dp = torch.einsum("bqhgv,bkhv->bhgqk", do5, vf)
+        ds = p * (dp - delta[..., None])
+        ds_low = ds.to(dtype).float()
+        q5 = qf.reshape(B, T, H, G, K)
+        dq = torch.einsum("bhgqk,bkhd->bqhgd", ds_low, kf).reshape(B, T, HQ, K) * ctx.scale
+        dk = torch.einsum("bhgqk,bqhgd->bkhd", ds_low, q5) * ctx.scale
+        dv = torch.einsum("bhgqk,bqhgv->bkhv", p.to(dtype).float(), do5)
+        dg = dsink = None
+        if g is not None:
+            # g_cumsum[t] - g_cumsum[s] enters score (t, s); g_cumsum is a
+            # prefix sum of g, so dg is a suffix sum of its gradient.
+            dgc = (ds.sum(-1) - ds.sum(-2)).permute(0, 3, 1, 2).reshape(B, T, HQ)
+            dg = dgc.flip(1).cumsum(1).flip(1).to(g.dtype)
+        if sink_bias is not None:
+            dsink = -(p_sink * delta).sum((0, 3)).reshape(sink_bias.shape).to(sink_bias.dtype)
+        return None, None, None, dq.to(dtype), dk.to(k.dtype), dv.to(v.dtype), dg, dsink
+
+
 def attn_parallel_ref(q, k, v, g, sink_bias, use_gate, use_sink_bias, window_size, scale, varlen, split_seed):
+    def naive(q, k, v, g, sink_bias):
+        if g is not None and q.dtype in (torch.float16, torch.bfloat16):
+            return _naive_parallel_attn_same_dtype(q, k, v, scale, window_size, g, sink_bias)
+        o, _ = naive_parallel_attn(q, k, v, scale=scale, window_size=window_size, g=g, sink_bias=sink_bias)
+        return o
+
     def step(q, k, v, g, h):
-        if use_gate and q.dtype in (torch.float16, torch.bfloat16):
-            # PyTorch in the case dtype, for the oracle's same-dtype error.
-            # The kernel stores o in the input dtype and its backward forms
-            # delta = sum(o * do) from that rounded o. When v is nearly
-            # constant, do . v - delta cancels to under 1% of its terms, so
-            # one ulp of o moves dg by tens of percent (issue 116). PyTorch's
-            # own bfloat16 autograd loses the same digits.
-            o = _naive_parallel_attn_same_dtype(
-                q, k, v, scale, window_size, g, sink_bias if use_sink_bias else None
-            )
-            return o, None
-        o, _ = naive_parallel_attn(
-            q, k, v,
-            scale=scale,
-            window_size=window_size,
-            g=g if use_gate else None,
-            sink_bias=sink_bias if use_sink_bias else None,
-        )
-        return o, None
+        args = (q, k, v, g if use_gate else None, sink_bias if use_sink_bias else None)
+        if q.dtype in (torch.float16, torch.bfloat16):
+            # PyTorch in the case dtype, for the oracle's same-dtype error,
+            # with the kernel's FlashAttention backward (see _FlashAttnGrad).
+            # The gated naive reference casts g to float32 and then fails
+            # on 16-bit v, so the gate stays in the input dtype here.
+            return _FlashAttnGrad.apply(naive, _attn_scale(q, scale), window_size, *args), None
+        return naive(*args), None
 
     return _naive(step, (q, k, v, g), None, varlen, split_seed)[0]
+
+
+def _attn_underflow(q, k, v, g, sink_bias, **params):
+    """Target.underflow_slack: a key whose weight is below float32's smallest
+    normal number contributes nothing on a GPU. With a sink logit about 88
+    above every score, every weight is, and parallel_attn's exp2(sink - max)
+    overflows its denominator to inf, so it returns 0 for outputs of up to
+    T * max|v| times that number (issue 113)."""
+    return v.shape[1] * float(v.abs().max()) * torch.finfo(torch.float32).smallest_normal
+
+
+def _attn_scale(q, scale):
+    """The scale parallel_attn applies to q . k: 1/sqrt(K) unless given."""
+    return q.shape[-1] ** -0.5 if scale is None else scale
 
 
 _stickbreaking_params = Params(attend_current=(False, True), scale=(None, 0.5), varlen=(False, True), split_seed=Seed())
@@ -2902,7 +2993,7 @@ TARGETS = [
     # saturated softmax that fp16 cannot follow (issue 116).
     _seq_target(
         "attn-parallel", attn_parallel, attn_parallel_ref, _attn_inputs, _attn_params,
-        values=tuple(v for v in SEQ_VALUES if v != "peaked"),
+        values=tuple(v for v in SEQ_VALUES if v != "peaked"), underflow_slack=_attn_underflow,
     ),
     _seq_target(
         "stickbreaking-attn-parallel", stickbreaking_attn_parallel, stickbreaking_attn_ref, _stickbreaking_inputs,
