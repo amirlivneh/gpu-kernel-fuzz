@@ -151,26 +151,38 @@ class _NoneModeRMSNorm(torch.autograd.Function):
     is no measure of what this mode can achieve. The oracle compares the
     kernel's error with this reference's error in the case dtype; the exact
     float64 reference is unchanged.
+
+    With input_dtype_m (the modulated kernel, issue 104), m = dY * (W + offset)
+    and its first product rstd * m are also rounded to the input dtype, as
+    there: that kernel adds the offset as a constexpr, so W + offset, m and
+    rstd * m stay in the input dtype. The plain kernel adds a float32 offset,
+    so m and rstd * m are float32.
     """
 
     @staticmethod
-    def forward(ctx, X, W, eps, offset):
+    def forward(ctx, X, W, eps, offset, input_dtype_m=False):
         dt = X.dtype
         mean_square = X.float().pow(2).mean(-1, keepdim=True).to(dt)
         rstd = torch.rsqrt(mean_square + torch.tensor(eps, dtype=dt))
         ctx.save_for_backward(X, W, rstd)
         ctx.offset = offset
+        ctx.input_dtype_m = input_dtype_m
         return X * rstd * (torch.tensor(offset, dtype=dt) + W)
 
     @staticmethod
     def backward(ctx, dY):
         X, W, rstd = ctx.saved_tensors
         Xf, r = X.float(), rstd.float()
-        m = dY.float() * (W.float() + ctx.offset)
+        if ctx.input_dtype_m:
+            m_low = dY * (W + ctx.offset)
+            m, first = m_low.float(), (rstd * m_low).float()
+        else:
+            m = dY.float() * (W.float() + ctx.offset)
+            first = r * m
         c = -r.pow(3) * (m * Xf).mean(-1, keepdim=True)
-        dX = (r * m + c * Xf).to(X.dtype)
+        dX = (first + c * Xf).to(X.dtype)
         dW = (dY.float() * Xf * r).reshape(-1, X.shape[-1]).sum(0).to(W.dtype)
-        return dX, dW, None, None
+        return dX, dW, None, None, None
 
 
 def rms_norm_ref(X, W, eps, offset, casting_mode, in_place, num_sms=None):
@@ -502,7 +514,7 @@ def modulated_rms_norm(X, W, scale, shift, eps, offset, casting_mode, in_place, 
 def modulated_rms_norm_ref(X, W, scale, shift, eps, offset, casting_mode, in_place, use_weight, use_shift, num_sms=None):
     if casting_mode == "none" and X.dtype in (torch.float16, torch.bfloat16):
         # Liger saves the inverse RMS in the input dtype here too; see _NoneModeRMSNorm.
-        y = _NoneModeRMSNorm.apply(X, W if use_weight else torch.ones_like(W), eps, offset if use_weight else 0.0)
+        y = _NoneModeRMSNorm.apply(X, W if use_weight else torch.ones_like(W), eps, offset if use_weight else 0.0, True)
     else:
         y = X * torch.rsqrt(X.pow(2).mean(-1, keepdim=True) + eps)
         if use_weight:

@@ -1,0 +1,66 @@
+"""Liger targets: low-precision references that mirror Liger's own arithmetic.
+
+These need Liger-Kernel installed (CI installs it after the unit tests), so
+they are skipped without it.
+"""
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+import torch
+
+pytest.importorskip("liger_kernel")
+
+from gpu_kernel_fuzz.case import Case  # noqa: E402
+from gpu_kernel_fuzz.oracle import check  # noqa: E402
+from gpu_kernel_fuzz.project import load_project  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+@pytest.fixture(scope="module")
+def liger():
+    project = load_project(ROOT / "projects" / "liger-kernel")
+    return {t.name: t for t in project.targets}
+
+
+def _modulated_none_case(dims, seed, tune=None):
+    params = {"casting_mode": "none", "eps": 1e-06, "in_place": False, "offset": 0.0, "use_shift": True, "use_weight": False}
+    return Case(
+        dims=dims, dtype="bfloat16", layout="contiguous", params=params, seed=seed,
+        target="modulated_rms_norm-backward", tune=tune, values="normal",
+    )  # fmt: skip
+
+
+def test_modulated_none_mode_bf16_rounding_of_rstd_times_m_is_not_a_finding(liger):
+    # Issue 104: one-column rows, casting_mode="none". The kernel rounds
+    # rstd * m to bfloat16 before the correction term cancels it, so its
+    # dX error is twice what a float32 rstd * m gives (0.237 against 0.051).
+    case = _modulated_none_case({"B": 4, "N": 1, "T": 17}, seed=451546526, tune=1497100288)
+    verdict = check(liger["modulated_rms_norm-backward"], case, DEVICE)
+    assert verdict.ok, verdict.detail
+
+
+class _DoubleGrad(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        return 2 * g
+
+
+def test_modulated_none_mode_wrong_x_gradient_is_still_caught(liger):
+    target = liger["modulated_rms_norm-backward"]
+
+    def broken(X, **kwargs):
+        return target.kernel(_DoubleGrad.apply(X), **kwargs)
+
+    case = _modulated_none_case({"B": 2, "N": 64, "T": 8}, seed=7)
+    assert check(target, case, DEVICE).ok
+    verdict = check(replace(target, kernel=broken), case, DEVICE)
+    assert not verdict.ok and verdict.kind == "numeric", verdict.detail
+    assert "grad of 'X'" in verdict.detail

@@ -154,3 +154,11 @@ were rounding noise, not bugs:
   one step of truncation, which matches their CUDA kernels. Corpus cases
   whose values or dtype a target no longer declares are skipped on replay.
 
+- **References that mirror the kernel's precision.** Where a kernel keeps an
+  intermediate in the input dtype by design, the fp16/bf16 reference rounds
+  the same intermediate, so the same-dtype rule measures what that design can
+  achieve. Liger RMSNorm and modulated RMSNorm with `casting_mode="none"`
+  keep the inverse RMS in the input dtype. The modulated kernel also rounds
+  `m = dY * (W + offset)` and `rstd * m` to it, which doubles the dX error of
+  one-column rows (issue 104). Liger's attention-residual reference rounds
+  normalized keys as Liger's own test does. The float64 reference stays exact.
