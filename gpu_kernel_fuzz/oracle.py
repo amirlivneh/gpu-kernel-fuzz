@@ -453,25 +453,52 @@ def _forward_backward(fn, inputs, params, names, case: Case, device: str):
 SAME_DTYPE_ERROR_FACTOR = 4.0
 
 
-def _same_dtype_reference_errors(target: Target, case: Case, names, upstream, ref_grads) -> list[Optional[float]]:
-    """Max abs error, per input grad, of PyTorch autograd in the case dtype on CPU.
+# PyTorch's error at one input can be luck: where a gradient is a sum of
+# large terms that cancel, whether its intermediates (an rsqrt, a normalized
+# key) happen to round the same way decides the result. The backward
+# same-dtype limit is therefore PyTorch's worst error over the case's inputs
+# and SAME_DTYPE_NEIGHBORS nearby inputs, each floating element moved by up to
+# one step of its dtype, every one compared against the float64 reference on
+# the same inputs (issue 191).
+SAME_DTYPE_NEIGHBORS = 4
+_NEIGHBOR_SEED_OFFSET = 0x6E31
 
-    None for a grad when the reference cannot run in that dtype, or when its
-    result has no finite elements to compare.
-    """
-    try:
-        inputs = build_inputs(target, case, "cpu")
-        leaves = {k: (v.detach().clone().requires_grad_(True) if k in names else v) for k, v in inputs.items()}
+
+def _neighbor_inputs(inputs: dict, gen: torch.Generator) -> dict:
+    """inputs with every floating element moved by up to one step of its dtype,
+    rounded back to that dtype, so the result is a representable nearby input."""
+    out = {}
+    for k, v in inputs.items():
+        if isinstance(v, torch.Tensor) and v.dtype.is_floating_point and v.dtype != torch.float64:
+            out[k] = _perturb(v.to(torch.float64), float(torch.finfo(v.dtype).eps), gen).to(v.dtype)
+        else:
+            out[k] = v
+    return out
+
+
+def _grad_errors(target: Target, case: Case, names, inputs: dict, upstream, exact_grads=None) -> list[Optional[float]]:
+    """Max abs error, per input grad, of autograd through the reference on
+    inputs (in their own dtypes) against float64 autograd on the same inputs
+    (or exact_grads when given)."""
+    leaves = {k: (v.detach().clone().requires_grad_(True) if k in names else v) for k, v in inputs.items()}
+    with torch.enable_grad():
+        outs = _as_tuple(target.reference(**leaves, **case.params))
+        pairs = [(o, g) for o, g in zip(outs, upstream) if g is not None]
+        grads = torch.autograd.grad(
+            [o for o, _ in pairs], [leaves[n] for n in names], [g.detach().to("cpu", o.dtype) for o, g in pairs], allow_unused=True
+        )
+    if exact_grads is None:
+        exact = {k: v.detach().to(torch.float64) if v.dtype.is_floating_point else v for k, v in inputs.items()}
+        exact_leaves = {k: (v.requires_grad_(True) if k in names else v) for k, v in exact.items()}
         with torch.enable_grad():
-            outs = _as_tuple(target.reference(**leaves, **case.params))
+            outs = _as_tuple(target.reference(**exact_leaves, **case.params))
             pairs = [(o, g) for o, g in zip(outs, upstream) if g is not None]
-            grads = torch.autograd.grad(
-                [o for o, _ in pairs], [leaves[n] for n in names], [g.detach().to("cpu", o.dtype) for o, g in pairs], allow_unused=True
+            exact_grads = torch.autograd.grad(
+                [o for o, _ in pairs], [exact_leaves[n] for n in names], [g.detach().to("cpu", torch.float64) for _, g in pairs], allow_unused=True
             )
-    except Exception:  # noqa: BLE001
-        return [None] * len(names)
+        exact_grads = [torch.zeros_like(exact_leaves[n]) if r is None else r for n, r in zip(names, exact_grads)]
     errs: list[Optional[float]] = []
-    for g, r in zip(grads, ref_grads):
+    for g, r in zip(grads, exact_grads):
         if g is None:
             errs.append(None)
             continue
@@ -480,6 +507,28 @@ def _same_dtype_reference_errors(target: Target, case: Case, names, upstream, re
             errs.append(None)
             continue
         errs.append(float((g.detach().to(torch.float64) - r.detach())[finite].abs().max()))
+    return errs
+
+
+def _same_dtype_reference_errors(target: Target, case: Case, names, upstream, ref_grads) -> list[Optional[float]]:
+    """Max abs error, per input grad, of PyTorch autograd in the case dtype on
+    CPU, over the case's inputs and SAME_DTYPE_NEIGHBORS nearby inputs.
+
+    None for a grad when the reference cannot run in that dtype, or when its
+    result has no finite elements to compare.
+    """
+    try:
+        inputs = build_inputs(target, case, "cpu")
+        errs = _grad_errors(target, case, names, inputs, upstream, ref_grads)
+    except Exception:  # noqa: BLE001
+        return [None] * len(names)
+    gen = torch.Generator().manual_seed(case.seed + _NEIGHBOR_SEED_OFFSET)
+    for _ in range(SAME_DTYPE_NEIGHBORS):
+        try:
+            moved = _grad_errors(target, case, names, _neighbor_inputs(inputs, gen), upstream)
+        except Exception:  # noqa: BLE001
+            continue
+        errs = [e if m is None else (m if e is None else max(e, m)) for e, m in zip(errs, moved)]
     return errs
 
 

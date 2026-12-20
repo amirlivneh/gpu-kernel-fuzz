@@ -132,7 +132,14 @@ were rounding noise, not bugs:
 - **Same-dtype reference.** Forward outputs, like gradients, pass if their
   max error is at most 4x (`SAME_DTYPE_ERROR_FACTOR`) that of the reference
   evaluated in the case dtype on CPU. A kernel that sums in another order is
-  routinely a few times worse than eager PyTorch.
+  routinely a few times worse than eager PyTorch. For gradients, the
+  reference's error is its worst over the case's inputs and 4 nearby inputs
+  (`SAME_DTYPE_NEIGHBORS`, each floating element moved by up to one step of
+  its dtype), each against the float64 reference on the same inputs. Where a
+  gradient is a sum of large terms that cancel, PyTorch's error at one input
+  is luck: in issue 191 the terms were about 7173, one float32 step of them
+  is 4.9e-4, and PyTorch was off by 1.3e-5 at the case's inputs but by up to
+  7.5e-4 one step away.
 - **Input rounding.** Where the exact answer is ill-conditioned (terms that
   cancel to near zero, constant rows under a normalization), any correct
   implementation can be off by as much as the exact answer moves when the
