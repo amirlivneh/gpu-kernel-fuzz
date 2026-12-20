@@ -180,7 +180,55 @@ def rms_norm(x, weight, bias, residual, eps, use_bias, use_residual, prenorm, re
     return out[0] if isinstance(out, tuple) else out
 
 
+class _ResidualRMSNorm(torch.autograd.Function):
+    """fla's rms_norm arithmetic with a residual, for the reference in fp16/bf16.
+
+    With a residual, fla adds x + residual in float32, takes rstd from that
+    float32 sum, and saves the sum rounded to the residual's dtype
+    (residual_in_fp32 has no effect then). The backward rebuilds
+    xhat = rounded sum * float32 rstd, so xhat is off by one rounding step of
+    the sum. When dx cancels (one column: dx = w * dy * rstd * (1 - xhat^2),
+    and 1 - xhat^2 = eps / (s^2 + eps) is tiny), that step dominates dx
+    (issue 56: 8% of dx, which is 4.9e-4 of w * dy * rstd, one fp16 step).
+    PyTorch's own autograd rounds differently, so it is no measure of what
+    this design can achieve. The oracle compares the kernel's error with this
+    reference's error in the case dtype; the exact float64 reference is
+    unchanged.
+    """
+
+    @staticmethod
+    def forward(ctx, x, weight, bias, residual, eps, prenorm):
+        s32 = x.float() + residual.float()
+        rstd = torch.rsqrt(s32.pow(2).mean(-1, keepdim=True) + eps)
+        y = s32 * rstd * weight.float()
+        if bias is not None:
+            y = y + bias.float()
+        s = s32.to(residual.dtype)
+        ctx.save_for_backward(s, weight, rstd)
+        ctx.has_bias = bias is not None
+        ctx.dtypes = (x.dtype, residual.dtype)
+        y = y.to(x.dtype)
+        return (y, s) if prenorm else y
+
+    @staticmethod
+    def backward(ctx, dy, ds=None):
+        s, weight, rstd = ctx.saved_tensors
+        xhat = s.float() * rstd
+        dyf = dy.float()
+        wdy = dyf * weight.float()
+        dx = (wdy - xhat * (xhat * wdy).mean(-1, keepdim=True)) * rstd
+        if ds is not None:
+            dx = dx + ds.float()
+        rows = (-1, s.shape[-1])
+        dw = (dyf * xhat).reshape(rows).sum(0).to(weight.dtype)
+        db = dyf.reshape(rows).sum(0).to(weight.dtype) if ctx.has_bias else None
+        x_dtype, res_dtype = ctx.dtypes
+        return dx.to(x_dtype), dw, db, dx.to(res_dtype), None, None
+
+
 def rms_norm_ref(x, weight, bias, residual, eps, use_bias, use_residual, prenorm, residual_in_fp32):
+    if use_residual and x.dtype in (torch.float16, torch.bfloat16):
+        return _ResidualRMSNorm.apply(x, weight, bias if use_bias else None, residual, eps, prenorm)
     s = x + residual if use_residual else x
     y = s * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + eps) * weight
     if use_bias:

@@ -185,3 +185,7 @@ were rounding noise, not bugs:
   as the kernel does: delta = sum(o * do) from the output as stored. With
   constant v and a sink taking 0.28% of the mass, the output rounds to
   exactly v in bfloat16, so dq is 0 where the exact one is 0.26 (issue 116).
+  The fp16/bf16 fla rms_norm reference with a residual adds x + residual in
+  float32, takes rstd from that sum and saves the sum in the residual dtype,
+  as fla does. The backward rebuilds xhat from the rounded sum, so with one
+  column one float16 step of the sum moves dx by 8% (issue 56).
