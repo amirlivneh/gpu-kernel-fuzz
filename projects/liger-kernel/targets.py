@@ -39,6 +39,7 @@ from liger_kernel.transformers.functional import (
 from liger_kernel.megatron import LigerMegatronSwiGLU
 
 from gpu_kernel_fuzz import Dim, Params, Seed, Target, Tensor
+from gpu_kernel_fuzz import reference as ref
 from gpu_kernel_fuzz.spec import VALUE_DISTRIBUTIONS
 
 ROWS = Dim(min=1, max=64, hints=(1, 8, 16, 32, 64))
@@ -198,7 +199,8 @@ def layer_norm(X, W, B, eps, num_sms=None):
 
 
 def layer_norm_ref(X, W, B, eps, num_sms=None):
-    return F.layer_norm(X, (X.shape[-1],), W, B, eps)
+    # In float32, Liger's arithmetic: see gpu_kernel_fuzz/reference.py (issue 3).
+    return ref.layer_norm_ref(X, W, B, eps)
 
 
 # --- Gated activations -------------------------------------------------------
@@ -1087,10 +1089,14 @@ TARGETS = [
         [Tensor("input", ("M", "V")), Tensor("target", ("M", "V"))],
         DIST,
         params=_jsd_params,
-        # Constant rows make every element round log(M) the same way, so one
-        # float32 step adds up over the vocabulary instead of averaging out
-        # (issue 79).
-        values=tuple(v for v in LOG_VALUES if v != "constant"),
+        # Constant and "small" rows (every log-probability within about 1e-3
+        # of 0) put P, Q and M within a few float32 steps of 1, while the
+        # divergence per element is about 2 steps (2.5e-7). Rounding exp and
+        # log there adds up over the vocabulary, and its sign depends on the
+        # math library: in issue 79 (V=32765, exact 0.00812) the kernel was
+        # off by 2.0e-5, PyTorch float32 by 4.4e-6 on the CI runner and by
+        # 1.5e-4 on another CPU, NumPy float32 by -6.0e-5.
+        values=tuple(v for v in LOG_VALUES if v not in ("constant", "small")),
         backward=True,
         grad_inputs=("input",),
     ),

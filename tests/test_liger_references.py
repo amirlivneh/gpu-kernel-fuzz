@@ -64,3 +64,20 @@ def test_modulated_none_mode_wrong_x_gradient_is_still_caught(liger):
     verdict = check(replace(target, kernel=broken), case, DEVICE)
     assert not verdict.ok and verdict.kind == "numeric", verdict.detail
     assert "grad of 'X'" in verdict.detail
+
+
+def test_jsd_does_not_draw_near_constant_log_probabilities(liger):
+    # Issue 79: with every log-probability within 1e-3 of 0, the divergence
+    # per element is about two float32 steps of 1, so exp and log rounding
+    # decides the result, and its sign depends on the CPU's math library.
+    for name in ("jsd", "jsd-backward"):
+        assert not {"constant", "small"} & set(liger[name].values)
+
+
+def test_float32_layer_norm_issue_3_case_passes(liger):
+    case = Case(
+        dims={"M": 14, "N": 2}, dtype="float32", layout="contiguous", params={"eps": 1e-06}, seed=1035330566,
+        target="layer_norm-backward", tune=285292179, values="large",
+    )  # fmt: skip
+    verdict = check(liger["layer_norm-backward"], case, DEVICE)
+    assert verdict.ok, verdict.detail

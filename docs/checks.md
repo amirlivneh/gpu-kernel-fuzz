@@ -149,7 +149,9 @@ were rounding noise, not bugs:
   where upstream behavior is deliberate or the comparison is meaningless:
   fla simple GLA drops `constant` and `peaked` values (its gate gradient is
   a difference of two equal sums), fla attn-parallel drops `peaked` (a
-  saturated softmax), Liger and Unsloth layer_norm drop them (zero variance
+  saturated softmax), Liger jsd drops `constant` and `small` (every
+  probability is within a few float32 steps of 1, so exp and log rounding
+  decide the result, issue 79), Liger and Unsloth layer_norm drop them (zero variance
   multiplies one rounding step of the mean by about 1/sqrt(eps)), and vLLM/SGLang `per_token_group_quant_int8` accepts
   one step of truncation, which matches their CUDA kernels. Corpus cases
   whose values or dtype a target no longer declares are skipped on replay.
@@ -162,3 +164,9 @@ were rounding noise, not bugs:
   `m = dY * (W + offset)` and `rstd * m` to it, which doubles the dX error of
   one-column rows (issue 104). Liger's attention-residual reference rounds
   normalized keys as Liger's own test does. The float64 reference stays exact.
+  The float32 LayerNorm and RMSNorm references of Liger and Unsloth do the
+  kernels' fused arithmetic (`gpu_kernel_fuzz/reference.py`). On near-constant
+  rows (LayerNorm) or one-column rows (RMSNorm), 1 - xhat^2 is tiny, so one
+  float32 step in the saved mean or rstd is a dX error of up to a few percent.
+  PyTorch's autograd rounds elsewhere and is off by less in some cases and by
+  more in others (issues 3 and 89).

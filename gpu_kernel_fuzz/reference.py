@@ -4,7 +4,8 @@ vLLM and SGLang implement the same operations (varlen prefill attention,
 paged decode attention, attention-state merging, fused MoE, int8/fp8
 activation quantization), so their targets share these references and the
 helpers that turn the fuzzer's plain tensors into the batch metadata the
-kernels expect (sequence lengths, KV slot tables, expert routing).
+kernels expect (sequence lengths, KV slot tables, expert routing). The
+normalization references at the end are shared by Liger and Unsloth.
 
 Everything derived from a case is computed from the case's tensors and
 params only, so the kernel side and the reference side see the same layout.
@@ -181,3 +182,70 @@ def quant_units_ref(x: torch.Tensor, qmax: float, eps: float = 1e-10) -> torch.T
 def grouped(x: torch.Tensor, group_size: int) -> torch.Tensor:
     """[..., N] -> [..., N // group_size, group_size]."""
     return x.reshape(*x.shape[:-1], x.shape[-1] // group_size, group_size)
+
+
+# --- normalization ----------------------------------------------------------------
+# Liger and Unsloth compute LayerNorm and RMSNorm per row in float32 with the
+# fused backward of the Triton tutorial: they save the row mean (LayerNorm) and
+# the inverse standard deviation, then form dX = rstd * (dY*W - mean(dY*W) -
+# xhat * mean(dY*W*xhat)). On rows where every value is close to the row mean
+# (LayerNorm) or with one column (RMSNorm), 1 - xhat^2 is tiny, so this
+# difference cancels: one float32 step in the saved mean or rstd becomes an
+# error of up to a few percent of dX (issues 3 and 89). Any float32
+# implementation rounds the mean and rstd; PyTorch's autograd rounds them in
+# other places, so how far it is off varies from case to case and is no
+# measure of what float32 can achieve. In float32 the references below do the
+# kernels' arithmetic, so the oracle's case-dtype comparison measures that.
+# The float64 reference, which defines the exact answer, is unchanged.
+
+
+class _Float32LayerNorm(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, X, W, B, eps):
+        mean = X.mean(-1, keepdim=True)
+        xc = X - mean
+        rstd = torch.rsqrt((xc * xc).mean(-1, keepdim=True) + eps)
+        ctx.save_for_backward(X, W, mean, rstd)
+        return xc * rstd * W + B
+
+    @staticmethod
+    def backward(ctx, dY):
+        X, W, mean, rstd = ctx.saved_tensors
+        xhat = (X - mean) * rstd
+        wdy = dY * W
+        c1 = (xhat * wdy).mean(-1, keepdim=True)
+        c2 = wdy.mean(-1, keepdim=True)
+        dX = (wdy - (xhat * c1 + c2)) * rstd
+        n = X.shape[-1]
+        return dX, (dY * xhat).reshape(-1, n).sum(0), dY.reshape(-1, n).sum(0), None
+
+
+def layer_norm_ref(X, W, B, eps):
+    """LayerNorm over the last dim; in float32 it does the fused kernels' arithmetic."""
+    if X.dtype == torch.float32:
+        return _Float32LayerNorm.apply(X, W, B, eps)
+    return torch.nn.functional.layer_norm(X, (X.shape[-1],), W, B, eps)
+
+
+class _Float32RMSNorm(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, X, W, eps, offset):
+        rstd = torch.rsqrt((X * X).mean(-1, keepdim=True) + eps)
+        ctx.save_for_backward(X, W, rstd)
+        ctx.offset = offset
+        return X * rstd * (W + offset)
+
+    @staticmethod
+    def backward(ctx, dY):
+        X, W, rstd = ctx.saved_tensors
+        normed = X * rstd
+        wdy = dY * (W + ctx.offset)
+        dX = rstd * (wdy - normed * (wdy * normed).mean(-1, keepdim=True))
+        return dX, (dY * normed).reshape(-1, X.shape[-1]).sum(0), None, None
+
+
+def rms_norm_ref(X, W, eps, offset: float = 0.0):
+    """X * rsqrt(mean(X^2) + eps) * (W + offset); in float32 it does the fused kernels' arithmetic."""
+    if X.dtype == torch.float32:
+        return _Float32RMSNorm.apply(X, W, eps, offset)
+    return X * torch.rsqrt(X.pow(2).mean(-1, keepdim=True) + eps) * (offset + W)

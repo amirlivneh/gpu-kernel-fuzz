@@ -29,6 +29,7 @@ import torch
 import torch.nn.functional as F
 
 from gpu_kernel_fuzz import Dim, Params, Seed, Target, Tensor
+from gpu_kernel_fuzz import reference as ref
 from gpu_kernel_fuzz.spec import VALUE_DISTRIBUTIONS
 
 
@@ -112,7 +113,8 @@ def rms_norm(X, W, eps):
 
 
 def rms_norm_ref(X, W, eps):
-    return X * torch.rsqrt(X.pow(2).mean(-1, keepdim=True) + eps) * W
+    # In float32, Unsloth's arithmetic: see gpu_kernel_fuzz/reference.py (issue 89).
+    return ref.rms_norm_ref(X, W, eps)
 
 
 # --- Gemma RMSNorm: all fp32, scales by (1 + W) -------------------------------
@@ -121,7 +123,7 @@ def gemma_rms_norm(X, W, eps):
 
 
 def gemma_rms_norm_ref(X, W, eps):
-    return X * torch.rsqrt(X.pow(2).mean(-1, keepdim=True) + eps) * (1.0 + W)
+    return ref.rms_norm_ref(X, W, eps, offset=1.0)
 
 
 # --- LayerNorm ----------------------------------------------------------------
@@ -130,7 +132,7 @@ def layer_norm(X, W, B, eps):
 
 
 def layer_norm_ref(X, W, B, eps):
-    return F.layer_norm(X, (X.shape[-1],), W, B, eps)
+    return ref.layer_norm_ref(X, W, B, eps)
 
 
 # --- Fused residual add + RMSNorm (decode path, no autograd) ------------------
