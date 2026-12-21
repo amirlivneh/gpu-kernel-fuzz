@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:  # claude-triage runs ci after it pushes a fix
 
 permissions:
   contents: read

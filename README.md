@@ -56,8 +56,8 @@ Set the repository variable `CONTINUOUS_FUZZING` to `false` to pause it, and
 `GPU_RUNNER` to a runner label to fuzz on real GPUs.
 
 Details, issue priorities and the dashboard: [docs/continuous-fuzzing.md](docs/continuous-fuzzing.md).
-When an issue is reopened, a scheduled Claude Code task investigates why and fixes
-the fuzzer if the finding was noise: [docs/reopen-triage.md](docs/reopen-triage.md).
+When an issue is reopened, or CI fails on main, a scheduled workflow runs Claude Code
+to investigate why and fix it: [docs/reopen-triage.md](docs/reopen-triage.md).
 Without a GPU, kernels run under the Triton CPU interpreter, with a shim for
 its gaps and coverage feedback: [docs/interpreter.md](docs/interpreter.md).
 
