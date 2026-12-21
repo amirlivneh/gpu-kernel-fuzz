@@ -174,7 +174,10 @@ were rounding noise, not bugs:
   keep the inverse RMS in the input dtype. The modulated kernel also rounds
   `m = dY * (W + offset)` and `rstd * m` to it, which doubles the dX error of
   one-column rows (issue 104). Liger's attention-residual reference rounds
-  normalized keys as Liger's own test does. The float64 reference stays exact.
+  normalized keys as Liger's own test does, in the forward only, since Liger's
+  backward uses the unrounded keys in float32; rounding in autograd too made
+  its float16 key gradient overflow to NaN, and the same-dtype limit then
+  skipped that element (issue 191). The float64 reference stays exact.
   The float32 LayerNorm and RMSNorm references of Liger and Unsloth do the
   kernels' fused arithmetic (`gpu_kernel_fuzz/reference.py`). On near-constant
   rows (LayerNorm) or one-column rows (RMSNorm), 1 - xhat^2 is tiny, so one

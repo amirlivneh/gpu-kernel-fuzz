@@ -13,7 +13,7 @@ import torch
 pytest.importorskip("liger_kernel")
 
 from gpu_kernel_fuzz.case import Case  # noqa: E402
-from gpu_kernel_fuzz.oracle import check  # noqa: E402
+from gpu_kernel_fuzz.oracle import _upstream_grads, build_inputs, check  # noqa: E402
 from gpu_kernel_fuzz.project import load_project  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -80,4 +80,30 @@ def test_float32_layer_norm_issue_3_case_passes(liger):
         target="layer_norm-backward", tune=285292179, values="large",
     )  # fmt: skip
     verdict = check(liger["layer_norm-backward"], case, DEVICE)
+    assert verdict.ok, verdict.detail
+
+
+ISSUE_191_FP16 = Case(
+    dims={"B": 2, "D": 2, "N": 7, "T": 16}, dtype="float16", layout="contiguous", params={"eps": 1e-06},
+    seed=672679470, target="attn_res-backward", tune=2093860167, values="mixed_scale",
+)  # fmt: skip
+
+
+def test_attn_res_float16_reference_gradients_do_not_overflow(liger):
+    # Issue 191, third reopen: with w_query near -67 the key gradient
+    # exceeds float16's range. Liger's backward runs in float32, so the
+    # float16 reference must too, or its w_norm gradient is NaN and the
+    # same-dtype limit ignores the element where key rounding matters.
+    target = liger["attn_res-backward"]
+    inputs = build_inputs(target, ISSUE_191_FP16, "cpu")
+    leaves = {k: v.detach().requires_grad_(True) for k, v in inputs.items()}
+    out = target.reference(**leaves, **ISSUE_191_FP16.params)
+    (upstream,) = _upstream_grads(ISSUE_191_FP16, [(out.shape, out.dtype)], "cpu")
+    out.backward(upstream)
+    for name, leaf in leaves.items():
+        assert torch.isfinite(leaf.grad).all(), (name, leaf.grad)
+
+
+def test_attn_res_issue_191_float16_case_passes(liger):
+    verdict = check(liger["attn_res-backward"], ISSUE_191_FP16, DEVICE)
     assert verdict.ok, verdict.detail
