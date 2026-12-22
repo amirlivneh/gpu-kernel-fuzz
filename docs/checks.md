@@ -154,6 +154,10 @@ were rounding noise, not bugs:
   (`Target.underflow_slack`). fla attn-parallel allows T * max|v| times it:
   with a sink logit about 89 above every score, every key weight is below
   it, and the kernel returns 0 where the exact output is 1.25e-38 (issue 113).
+  fla stickbreaking-attn-parallel allows the same: with every score near -94,
+  each weight is 2.2e-41, which rounds to 0 in bfloat16, and 250 of them add up
+  to an exact output of 1.6e-38 (issue 121). T counts the keys one query can
+  see, up to B * T in a variable-length batch.
 - **Undefined answers.** Inputs are finite, so a NaN exact answer (a mean
   over zero elements, for example) is undefined, and any output passes.
 - **Declared behavior.** A target narrows its value classes or tolerances

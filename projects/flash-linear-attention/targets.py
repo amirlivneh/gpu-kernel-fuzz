@@ -1320,13 +1320,17 @@ def attn_parallel_ref(q, k, v, g, sink_bias, use_gate, use_sink_bias, window_siz
     return _naive(step, (q, k, v, g), None, varlen, split_seed)[0]
 
 
-def _attn_underflow(q, k, v, g, sink_bias, **params):
+def _attn_underflow(v, varlen, **inputs):
     """Target.underflow_slack: a key whose weight is below float32's smallest
     normal number contributes nothing on a GPU. With a sink logit about 88
     above every score, every weight is, and parallel_attn's exp2(sink - max)
     overflows its denominator to inf, so it returns 0 for outputs of up to
-    T * max|v| times that number (issue 113)."""
-    return v.shape[1] * float(v.abs().max()) * torch.finfo(torch.float32).smallest_normal
+    T * max|v| times that number (issue 113). Stick-breaking attention with
+    every score near -94 has weights of 2.2e-41, which round to 0 in bfloat16
+    (same exponent range as float32) before the product with v (issue 121).
+    With varlen, one packed sequence can hold nearly all B * T tokens."""
+    keys = v.shape[0] * v.shape[1] if varlen else v.shape[1]
+    return keys * float(v.abs().max()) * torch.finfo(torch.float32).smallest_normal
 
 
 def _attn_scale(q, scale):
@@ -3045,7 +3049,7 @@ TARGETS = [
     ),
     _seq_target(
         "stickbreaking-attn-parallel", stickbreaking_attn_parallel, stickbreaking_attn_ref, _stickbreaking_inputs,
-        _stickbreaking_params,
+        _stickbreaking_params, underflow_slack=_attn_underflow,
     ),
     _seq_target("linear-attn-chunk", linear_attn_chunk, linear_attn_ref, _linear_inputs, _linear_params),
     _seq_target("linear-attn-fused-chunk", linear_attn_fused_chunk, linear_attn_ref, _linear_inputs, _linear_params),

@@ -1,4 +1,4 @@
-"""fla parallel_attn: underflow slack and the FlashAttention backward reference.
+"""fla attention: underflow slack and the FlashAttention backward reference.
 
 Issue 113: a sink logit about 89 above every score gives each key a weight
 below float32's smallest normal number. parallel_attn's exp2(sink - max)
@@ -9,6 +9,10 @@ Issue 116: with a sink taking 0.28% of the mass and constant v, the exact
 output 0.99717 * v rounds to exactly v in bfloat16. The kernel's backward
 forms delta = sum(o * do) from that stored o, as FlashAttention does, so
 do . v - delta is 0 and dq is 0 where the exact one is 0.26.
+
+Issue 121: stick-breaking attention with every score at -93.6 has weights of
+2.2e-41. They round to 0 in bfloat16, whose smallest subnormal is 9.2e-41, so
+parallel_stickbreaking_attn returns 0 where 250 of them add up to 1.6e-38.
 
 These need flash-linear-attention installed (CI installs it after the unit
 tests), so they are skipped without it.
@@ -46,6 +50,11 @@ ISSUE_116 = Case(
     dims={"B": 1, "H": 1, "K": 1, "T": 2, "V": 14}, dtype="bfloat16", layout="contiguous",
     params={"scale": None, "split_seed": 1343208716, "use_gate": False, "use_sink_bias": True, "varlen": False, "window_size": None},
     seed=131387200, target="attn-parallel-backward", tune=1089553168, values="constant",
+)  # fmt: skip
+ISSUE_121 = Case(
+    dims={"B": 3, "H": 1, "K": 66, "T": 95, "V": 1}, dtype="bfloat16", layout="contiguous",
+    params={"attend_current": False, "scale": 0.5, "split_seed": 1104273765, "varlen": True},
+    seed=677177192, target="stickbreaking-attn-parallel", tune=611794320, values="constant",
 )  # fmt: skip
 
 
@@ -107,3 +116,22 @@ def test_flashattention_backward_matches_autograd_without_rounding(fla, use_gate
     got = torch.autograd.grad(_FlashAttnGrad.apply(forward, 0.4, window_size, q, k, v, gg, ss), leaves, do)
     for a, b in zip(got, want):
         torch.testing.assert_close(a, b, atol=2e-6, rtol=2e-6)
+
+
+def test_underflowed_stickbreaking_weights_are_not_a_finding(fla):
+    _, targets = fla
+    target = targets["stickbreaking-attn-parallel"]
+    verdict = check(target, ISSUE_121, DEVICE)
+    assert verdict.ok, verdict.detail
+    assert not check(replace(target, underflow_slack=None), ISSUE_121, DEVICE).ok
+
+
+def test_wrong_stickbreaking_output_is_still_caught_on_the_underflow_case(fla):
+    _, targets = fla
+    target = targets["stickbreaking-attn-parallel"]
+
+    def wrong(**kwargs):
+        o, rem = target.kernel(**kwargs)
+        return o + 1e-34, rem
+
+    assert not check(replace(target, kernel=wrong), ISSUE_121, DEVICE).ok
