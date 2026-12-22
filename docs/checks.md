@@ -182,6 +182,13 @@ were rounding noise, not bugs:
   backward uses the unrounded keys in float32; rounding in autograd too made
   its float16 key gradient overflow to NaN, and the same-dtype limit then
   skipped that element (issue 191). The float64 reference stays exact.
+  Its float32 reference sums the softmax backward's `alpha * g` over blocks in
+  four orders and keeps the one that rounds furthest from the exact sum. When
+  one block has nearly all the weight, that sum cancels against the block's
+  own g, so the score gradient is a whole number of float32 steps of g, and
+  the sum order picks the step. Nearby inputs do not show this, because they
+  move both sides together: PyTorch stayed 0.2 steps off and Liger 1.2, over
+  24 nearby inputs (issue 191).
   The float32 LayerNorm and RMSNorm references of Liger and Unsloth do the
   kernels' fused arithmetic (`gpu_kernel_fuzz/reference.py`). On near-constant
   rows (LayerNorm) or one-column rows (RMSNorm), 1 - xhat^2 is tiny, so one

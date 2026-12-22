@@ -107,3 +107,30 @@ def test_attn_res_float16_reference_gradients_do_not_overflow(liger):
 def test_attn_res_issue_191_float16_case_passes(liger):
     verdict = check(liger["attn_res-backward"], ISSUE_191_FP16, DEVICE)
     assert verdict.ok, verdict.detail
+
+
+ISSUE_191_FP32 = Case(
+    dims={"B": 2, "D": 4096, "N": 8, "T": 1}, dtype="float32", layout="contiguous", params={"eps": 1e-06},
+    seed=2114236997, target="attn_res-backward", tune=1124630653, values="normal",
+)  # fmt: skip
+
+
+def test_attn_res_issue_191_float32_sum_order_is_not_a_finding(liger):
+    # Issue 191, float32 with D=4096: one block has weight 0.99992, so its score
+    # gradient is -69.3179 minus a sum of -69.3128. The kernel's sum is one
+    # float32 step (7.6e-6) from PyTorch's, which is 8.8e-5 in dV.
+    verdict = check(liger["attn_res-backward"], ISSUE_191_FP32, DEVICE)
+    assert verdict.ok, verdict.detail
+
+
+@pytest.mark.parametrize("name", ["V", "w_query", "w_norm"])
+def test_attn_res_wrong_float32_gradient_is_still_caught(liger, name):
+    target = liger["attn_res-backward"]
+
+    def broken(**kwargs):
+        kwargs[name] = _DoubleGrad.apply(kwargs[name])
+        return target.kernel(**kwargs)
+
+    verdict = check(replace(target, kernel=broken), ISSUE_191_FP32, DEVICE)
+    assert not verdict.ok and verdict.kind == "numeric", verdict.detail
+    assert f"grad of '{name}'" in verdict.detail

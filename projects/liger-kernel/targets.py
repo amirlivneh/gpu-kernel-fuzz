@@ -979,6 +979,56 @@ def attn_res(V, w_query, w_norm, eps):
     return liger_attn_res(V, w_query, w_norm, eps)
 
 
+def _worst_order_sum(terms):
+    """Sum over dim 0 in the terms' dtype, in the order that rounds furthest from the exact sum."""
+
+    def in_order(ts):
+        total = ts[0]
+        for t in ts[1:]:
+            total = total + t
+        return total
+
+    def neighbors_first(ts):
+        while len(ts) > 1:
+            ts = [in_order(ts[i : i + 2]) for i in range(0, len(ts), 2)]
+        return ts[0]
+
+    def halves_first(ts):
+        while len(ts) > 1:
+            half = (len(ts) + 1) // 2
+            ts = [in_order(ts[i::half]) for i in range(half)]
+        return ts[0]
+
+    ts = list(terms.unbind(0))
+    sums = torch.stack([in_order(ts), in_order(ts[::-1]), neighbors_first(ts), halves_first(ts)])
+    worst = (sums.double() - terms.double().sum(0)).abs().argmax(0, keepdim=True)
+    return sums.gather(0, worst)[0]
+
+
+class _SoftmaxWorstOrder(torch.autograd.Function):
+    """Softmax over dim 0 whose backward sums the blocks in the order that rounds worst.
+
+    The score gradient is alpha * (g - sum(alpha * g)), in Liger and in
+    PyTorch. When one block takes nearly all the weight, the sum is nearly
+    that block's g and the two cancel, so the result is a whole number of
+    float32 steps of g. Which step depends on the order of the sum, and it
+    stays the same at nearby inputs, because they move g and the sum together.
+    In issue 191 (float32, D=4096) g is -69.3, one step is 7.6e-6, the exact
+    score gradient is -0.00513, PyTorch lands 0.2 steps from it and Liger 1.2.
+    """
+
+    @staticmethod
+    def forward(ctx, scores):
+        alpha = torch.softmax(scores, dim=0)
+        ctx.save_for_backward(alpha)
+        return alpha
+
+    @staticmethod
+    def backward(ctx, g):
+        (alpha,) = ctx.saved_tensors
+        return alpha * (g - _worst_order_sum(alpha * g))
+
+
 def attn_res_ref(V, w_query, w_norm, eps):
     if V.dtype in (torch.float16, torch.bfloat16):
         # Liger's precision for fp16/bf16, as in its own test reference: the
@@ -999,7 +1049,8 @@ def attn_res_ref(V, w_query, w_norm, eps):
         alpha = torch.softmax((k * w_query.float()).sum(-1), dim=0)
         return (alpha[..., None] * Vf).sum(0).to(V.dtype)
     r = V * torch.rsqrt(V.pow(2).mean(-1, keepdim=True) + eps) * w_norm
-    alpha = torch.softmax((r * w_query).sum(-1), dim=0)
+    scores = (r * w_query).sum(-1)
+    alpha = _SoftmaxWorstOrder.apply(scores) if V.dtype == torch.float32 else torch.softmax(scores, dim=0)
     return (alpha[..., None] * V).sum(0)
 
 
