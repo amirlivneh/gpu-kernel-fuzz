@@ -1038,15 +1038,18 @@ def attn_res_ref(V, w_query, w_norm, eps):
         # e times (issue 191). PyTorch's all-bf16 math rounds at other points,
         # so its error is no measure of what this kernel can achieve. The exact
         # float64 reference is unchanged.
-        # The rounding is forward only: Liger's backward uses the unrounded
-        # keys in float32. Rounding in autograd as well made the key gradient
-        # float16, which overflows with large weights and hid this reference's
-        # error from the same-dtype limit (issue 191, third reopen).
+        # The rounding only changes the scores' values: Liger's backward uses
+        # the unrounded keys in float32 for every gradient. Rounding in
+        # autograd as well made the key gradient float16, which overflows with
+        # large weights and hid this reference's error from the same-dtype
+        # limit. Rounded keys in the w_query gradient hid it too: the score
+        # gradients sum to 0 over blocks, so keys that round to the same value
+        # cancel exactly, and Liger's unrounded ones do not (both issue 191).
         Vf = V.float()
         r = Vf * torch.rsqrt(Vf.pow(2).mean(-1, keepdim=True) + eps)
-        k = r * w_norm.float()
-        k = k + ((r.to(V.dtype) * w_norm).float() - k).detach()
-        alpha = torch.softmax((k * w_query.float()).sum(-1), dim=0)
+        scores = (r * w_norm.float() * w_query.float()).sum(-1)
+        rounded = ((r.to(V.dtype) * w_norm).float() * w_query.float()).sum(-1)
+        alpha = torch.softmax(rounded.detach() + (scores - scores.detach()), dim=0)
         return (alpha[..., None] * Vf).sum(0).to(V.dtype)
     r = V * torch.rsqrt(V.pow(2).mean(-1, keepdim=True) + eps) * w_norm
     scores = (r * w_query).sum(-1)

@@ -181,7 +181,10 @@ were rounding noise, not bugs:
   normalized keys as Liger's own test does, in the forward only, since Liger's
   backward uses the unrounded keys in float32; rounding in autograd too made
   its float16 key gradient overflow to NaN, and the same-dtype limit then
-  skipped that element (issue 191). The float64 reference stays exact.
+  skipped that element (issue 191). The w_query gradient uses the unrounded
+  keys too: with rounded ones, blocks whose keys round to the same value
+  cancel exactly, which hid the effect of the rounded scores (issue 191).
+  The float64 reference stays exact.
   Its float32 reference sums the softmax backward's `alpha * g` over blocks in
   four orders and keeps the one that rounds furthest from the exact sum. When
   one block has nearly all the weight, that sum cancels against the block's

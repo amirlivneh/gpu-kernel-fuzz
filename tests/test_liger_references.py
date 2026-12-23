@@ -134,3 +134,36 @@ def test_attn_res_wrong_float32_gradient_is_still_caught(liger, name):
     verdict = check(replace(target, kernel=broken), ISSUE_191_FP32, DEVICE)
     assert not verdict.ok and verdict.kind == "numeric", verdict.detail
     assert f"grad of '{name}'" in verdict.detail
+
+
+ISSUE_191_BF16 = Case(
+    dims={"B": 2, "D": 1, "N": 2, "T": 15}, dtype="bfloat16", layout="contiguous", params={"eps": 1e-06},
+    seed=1232788342, target="attn_res-backward", tune=1091859278, values="mixed_scale",
+)  # fmt: skip
+
+
+def test_attn_res_issue_191_bfloat16_query_gradient_is_not_a_finding(liger):
+    # Issue 191, bfloat16 with D=1: the keys -252 and -251.91 both round to
+    # -252, so scores 9 apart become a tie and the score gradients grow from
+    # 0.9 to 2225. The kernel multiplies them by the unrounded keys, so its
+    # w_query gradient is 202 instead of -0.065. A reference that keeps the
+    # rounded keys in autograd gets 0.1, because equal keys cancel.
+    verdict = check(liger["attn_res-backward"], ISSUE_191_BF16, DEVICE)
+    assert verdict.ok, verdict.detail
+
+
+def test_attn_res_wrong_bfloat16_query_gradient_is_still_caught(liger):
+    target = liger["attn_res-backward"]
+    case = Case(
+        dims={"B": 2, "D": 1, "N": 8, "T": 2}, dtype="bfloat16", layout="contiguous", params={"eps": 1e-05},
+        seed=1137615705, target="attn_res-backward", tune=915964099, values="mixed_scale",
+    )  # fmt: skip
+
+    def broken(**kwargs):
+        kwargs["w_query"] = _DoubleGrad.apply(kwargs["w_query"])
+        return target.kernel(**kwargs)
+
+    assert check(target, case, DEVICE).ok
+    verdict = check(replace(target, kernel=broken), case, DEVICE)
+    assert not verdict.ok and verdict.kind == "numeric", verdict.detail
+    assert "grad of 'w_query'" in verdict.detail
