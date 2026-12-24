@@ -212,5 +212,7 @@ were rounding noise, not bugs:
   measured against themselves. In issue 105 q and k are orthogonal, so the
   exact GDN-2 output is 0. The naive reference returned up to 1.1e-8 and the
   kernel 5.6e-9, and one element did not move at all when the inputs were
-  perturbed. The GDN-2 reference now runs the naive function in float64
-  (`_Float64Naive` in the fla targets).
+  perturbed. Every fla reference that calls a naive function now carries the
+  `_exact` decorator, which runs it in float64 when the inputs are float64. A
+  new reference needs it too: `tests/test_fla_exact_references.py` fails on
+  any reference that rounds to float32 on the way.

@@ -8,13 +8,13 @@ logsumexp.
 Sequence-mixing ops (most of fla's kernels): the chunked, fused-chunk,
 fused-recurrent and parallel implementations of an op are each compared
 against fla's own ``naive_`` reference for that op, a plain PyTorch loop over
-time steps. fla's naive functions compute in float32 whatever they are given,
-so tolerances are relative to the largest element of each output, as in
-fla's own tests. Under _Float64Naive a naive function keeps float64 inputs in
-float64, so its answer is exact (GDN-2 uses it).
+time steps. Tolerances are relative to the largest element of each output, as
+in fla's own tests. fla's naive functions compute in float32 whatever they are
+given, so every reference that calls one carries the _exact decorator, which
+keeps float64 inputs in float64.
 """
 
-import contextlib
+import functools
 import math
 import random
 import unittest.mock
@@ -123,6 +123,7 @@ from fla.ops.rwkv7 import fused_mul_recurrent_rwkv7
 from fla.ops.rwkv7.gate_output_correction import gate_output_correction
 from fla.ops.rwkv7.naive import naive_gate_output_correction
 from fla.ops.cyfa import chunk_cyfa, fused_recurrent_cyfa
+from fla.ops.cyfa import utils as cyfa_utils
 from fla.ops.cyfa.naive import naive_recurrent_cyfa
 from torch.overrides import TorchFunctionMode
 
@@ -376,6 +377,17 @@ class _Float64Naive(TorchFunctionMode):
     reference's error in the case dtype, measured against itself, is 0.
     """
 
+    def __enter__(self):
+        # Tensors made without a dtype (torch.zeros(B, H, K, V)) follow the default.
+        self.default_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.float64)
+        return super().__enter__()
+
+    def __exit__(self, *exc):
+        # Leave the mode first: it would widen the float32 passed here too.
+        super().__exit__(*exc)
+        torch.set_default_dtype(self.default_dtype)
+
     def __torch_function__(self, func, types, args=(), kwargs=None):
         def widen(x):
             return torch.float64 if x is torch.float32 else x
@@ -383,6 +395,27 @@ class _Float64Naive(TorchFunctionMode):
         if func is torch.Tensor.float:
             func = torch.Tensor.double
         return func(*map(widen, args), **{k: widen(v) for k, v in (kwargs or {}).items()})
+
+
+def _exact(reference):
+    """Decorator for references that call an fla naive function: float64
+    inputs ask for the exact answer, so compute it in float64 (issue 105).
+    In any other dtype the naive function runs as fla wrote it."""
+
+    @functools.wraps(reference)
+    def run(*args, **kwargs):
+        tensors = [x for x in (*args, *kwargs.values()) if isinstance(x, torch.Tensor)]
+        if not any(t.dtype == torch.float64 for t in tensors):
+            return reference(*args, **kwargs)
+        # x.float() copies a float64 input; x.double() returns x itself. Copy
+        # here, so that in-place updates in a naive function miss the inputs.
+        def copy(x):
+            return x.clone() if isinstance(x, torch.Tensor) else x
+
+        with _Float64Naive():
+            return reference(*map(copy, args), **{k: copy(v) for k, v in kwargs.items()})
+
+    return run
 
 
 def _v_first(state, state_v_first):
@@ -469,6 +502,7 @@ def gla_fused_recurrent(q, k, v, g, h0, reverse, scale, use_initial_state, outpu
     return _outputs(o, ht)
 
 
+@_exact
 def gla_ref(q, k, v, g, h0, scale, use_initial_state, output_final_state, state_v_first, varlen, split_seed, reverse=False):
     def step(q, k, v, g, h):
         o, ht = naive_recurrent_gla(q, k, v, g, initial_state=h, output_final_state=output_final_state)
@@ -553,6 +587,7 @@ def simple_gla_fused_chunk(q, k, v, g, g_gamma, h0, gate, scale, use_initial_sta
     return _outputs(o, ht)
 
 
+@_exact
 def simple_gla_ref(
     q, k, v, g, g_gamma, h0, gate, scale, use_initial_state, output_final_state, varlen, split_seed,
     state_v_first=False, reverse=False,
@@ -573,6 +608,7 @@ def simple_gla_parallel(q, k, v, g, scale, varlen, split_seed):
     return parallel_simple_gla(q, k, v, g=g, scale=scale, cu_seqlens=cu_seqlens)[0]
 
 
+@_exact
 def simple_gla_parallel_ref(q, k, v, g, scale, varlen, split_seed):
     def step(q, k, v, g, h):
         return naive_parallel_simple_gla(q, k, v, g, scale=scale)[0], None
@@ -636,6 +672,7 @@ def delta_rule_fused_recurrent(
     return _outputs(o, ht)
 
 
+@_exact
 def delta_rule_ref(q, k, v, beta, h0, scale, use_initial_state, output_final_state, use_qk_l2norm_in_kernel, varlen, split_seed):
     if use_qk_l2norm_in_kernel:
         q, k = _l2(q), _l2(k)
@@ -706,6 +743,7 @@ def _gated_delta(
     return _outputs(o, ht)
 
 
+@_exact
 def _gated_delta_ref(
     naive, q, k, v, g, beta, h0, beta_mode, state_v_first, scale, use_initial_state, output_final_state,
     use_qk_l2norm_in_kernel, varlen, split_seed,
@@ -772,6 +810,7 @@ def hgrn_fused_recurrent(x, g, h0, use_initial_state, output_final_state, varlen
     return _outputs(o, ht)
 
 
+@_exact
 def hgrn_ref(x, g, h0, use_initial_state, output_final_state, varlen=False, split_seed=0):
     def step(x, g, h):
         return naive_recurrent_hgrn(x, g, initial_state=h, output_final_state=output_final_state)
@@ -833,6 +872,7 @@ def rwkv6_fused_recurrent_ref(r, k, v, w, u, h0, reverse, scale, use_initial_sta
     return (o, *(h.detach() for h in ht))
 
 
+@_exact
 def rwkv6_ref(r, k, v, w, u, h0, scale, use_initial_state, output_final_state, varlen, split_seed, reverse=False):
     def step(r, k, v, w, h):
         # naive_recurrent_rwkv6 takes [B, H, T, ...].
@@ -912,6 +952,7 @@ def gsa_fused_recurrent(
     return _outputs(o, tuple(final) if output_final_state else None)
 
 
+@_exact
 def gsa_ref(
     q, k, v, s, g, hk0, hv0, use_gate, scale, use_initial_state, output_final_state, varlen, split_seed,
     checkpoint_level=2, reverse=False,
@@ -939,6 +980,7 @@ def abc_chunk(q, k, v, s, hk0, hv0, use_initial_state, output_final_state):
     return _outputs(o, tuple(h.detach() for h in final) if output_final_state else None)
 
 
+@_exact
 def abc_ref(q, k, v, s, hk0, hv0, use_initial_state, output_final_state):
     # naive_recurrent_abc takes [B, H, T, ...].
     o, final = naive_recurrent_abc(
@@ -988,6 +1030,7 @@ def comba_fused_recurrent(
     return _outputs(o, ht)
 
 
+@_exact
 def comba_ref(
     q, k, v, g, beta, h0, p_mode, scale, use_initial_state, output_final_state, use_qk_l2norm_in_kernel, varlen, split_seed
 ):
@@ -1042,6 +1085,7 @@ def gdn2_fused_recurrent(q, k, v, g, b, w, h0, **settings):
     return _gdn2(fused_recurrent_gdn2, q, k, v, g, b, w, h0, **settings)
 
 
+@_exact
 def gdn2_ref(
     q, k, v, g, b, w, h0, state_v_first, scale, use_initial_state, output_final_state,
     use_qk_l2norm_in_kernel, varlen, split_seed,
@@ -1050,11 +1094,9 @@ def gdn2_ref(
         q, k = _l2(q), _l2(k)
 
     def step(q, k, v, g, b, w, h):
-        # float64 inputs ask for the exact answer (issue 105).
-        with _Float64Naive() if q.dtype == torch.float64 else contextlib.nullcontext():
-            return naive_recurrent_gdn2(
-                q=q, k=k, v=v, g=g, b=b, w=w, scale=scale, initial_state=h, output_final_state=output_final_state
-            )
+        return naive_recurrent_gdn2(
+            q=q, k=k, v=v, g=g, b=b, w=w, scale=scale, initial_state=h, output_final_state=output_final_state
+        )
 
     o, ht = _naive(step, (q, k, v, g, b, w), h0 if use_initial_state else None, varlen, split_seed)
     return _outputs(o, _v_first(ht, state_v_first))
@@ -1103,6 +1145,7 @@ def triadic_gdn_fused_recurrent(q, k, v, k2, q2, g, beta, h0, **settings):
     return _triadic(fused_recurrent_triadic_gdn, q, k, v, k2, q2, g, beta, h0, **settings)
 
 
+@_exact
 def triadic_gdn_ref(q, k, v, k2, q2, g, beta, h0, scale, use_initial_state, output_final_state, varlen, split_seed):
     def step(q, k, v, k2, q2, g, beta, h):
         return naive_recurrent_triadic_gdn(
@@ -1159,6 +1202,7 @@ def gated_oja_rule2_fused_recurrent(q, k, v, gv, b, c, h0, **settings):
     return _oja2(fused_recurrent_gated_oja_rule2, q, k, v, gv, b, c, h0, **settings)
 
 
+@_exact
 def gated_oja_rule2_ref(
     q, k, v, gv, b, c, h0, scale, use_initial_state, output_final_state, use_q_l2norm, use_k_l2norm, varlen, split_seed
 ):
@@ -1321,6 +1365,7 @@ class _FlashAttnGrad(torch.autograd.Function):
         return None, None, None, dq.to(dtype), dk.to(k.dtype), dv.to(v.dtype), dg, dsink
 
 
+@_exact
 def attn_parallel_ref(q, k, v, g, sink_bias, use_gate, use_sink_bias, window_size, scale, varlen, split_seed):
     def naive(q, k, v, g, sink_bias):
         if g is not None and q.dtype in (torch.float16, torch.bfloat16):
@@ -1368,6 +1413,7 @@ def stickbreaking_attn_parallel(q, k, v, attend_current, scale, varlen, split_se
     return parallel_stickbreaking_attn(q, k, v, scale=scale, attend_current=attend_current, cu_seqlens=cu_seqlens)
 
 
+@_exact
 def stickbreaking_attn_ref(q, k, v, attend_current, scale, varlen, split_seed):
     def step(q, k, v, h):
         # (o, rem): rem travels as the "state" so both are concatenated over sequences.
@@ -1434,11 +1480,12 @@ def linear_attn_fused_recurrent(q, k, v, h0, z0, reverse, **settings):
     return _linear(fused_recurrent_linear_attn, q, k, v, h0, z0, reverse=reverse, **settings)
 
 
+@_exact
 def linear_attn_ref(
     q, k, v, h0, z0, normalize, scale, use_initial_state, output_final_state, varlen, split_seed, reverse=False
 ):
     def step(q, k, v, h):
-        # The reference computes in float32 and cannot mix in a float64 state.
+        # The reference computes in float32 and cannot mix in a state of another dtype.
         if h is not None:
             h = tuple(x.float() for x in h) if isinstance(h, tuple) else h.float()
         o, ht = naive_recurrent_linear_attn(
@@ -1479,6 +1526,7 @@ def retention_parallel(q, k, v, **settings):
     return _retention(parallel_retention, q, k, v, **settings)
 
 
+@_exact
 def retention_ref(q, k, v, scale, varlen, split_seed, reverse=False, state_v_first=False):
     def step(q, k, v, h):
         # naive_retention takes [B, H, T, ...] and scales the queries by K ** -0.5.
@@ -1507,6 +1555,7 @@ def based_parallel(q, k, v, use_norm, scale):
     return parallel_based(q, k, v, scale=scale, use_norm=use_norm)
 
 
+@_exact
 def based_ref(q, k, v, use_norm, scale):
     # naive_parallel_based takes [B, H, T, ...].
     o = naive_parallel_based(*(t.transpose(1, 2) for t in (q, k, v)), scale=scale, use_norm=use_norm)
@@ -1520,6 +1569,7 @@ def rebased_parallel(q, k, v, use_normalize, use_scale, eps):
     return parallel_rebased(q, k, v, eps=eps, use_scale=use_scale, use_normalize=use_normalize)
 
 
+@_exact
 def rebased_ref(q, k, v, use_normalize, use_scale, eps):
     q, k, v = (t.transpose(1, 2) for t in (q, k, v))
     scale = None if use_scale else 1.0
@@ -1555,6 +1605,7 @@ def forgetting_attn_parallel(q, k, v, g, window_size, scale, varlen, split_seed)
     return parallel_forgetting_attn(q, k, v, g, scale=scale, window_size=window_size, cu_seqlens=cu_seqlens)
 
 
+@_exact
 def forgetting_attn_ref(q, k, v, g, window_size, scale, varlen, split_seed):
     q, g = _heads(q, g)
 
@@ -1565,7 +1616,7 @@ def forgetting_attn_ref(q, k, v, g, window_size, scale, varlen, split_seed):
 
 
 def _f32(*tensors):
-    """float32 copies for naive references that compute in float32 and cannot mix in float64."""
+    """float32 copies (float64 under _exact) for naive references that cannot mix dtypes."""
     return [None if t is None else t.float() for t in tensors]
 
 
@@ -1606,6 +1657,7 @@ def gated_delta_product_chunk(
     return _outputs(o, ht)
 
 
+@_exact
 def gated_delta_product_ref(
     q, k, v, g, beta, h0, use_gate, scale, use_initial_state, output_final_state, use_qk_l2norm_in_kernel, varlen, split_seed
 ):
@@ -1675,6 +1727,7 @@ def momentum_delta_rule_fused_recurrent(*args, **settings):
     return _momentum(fused_recurrent_momentum_delta_rule, *args, **settings)
 
 
+@_exact
 def momentum_delta_rule_ref(
     q, k, v, p, log_alpha, log_mu, beta, eta, s0, m0, scale, use_initial_state, output_final_state,
     use_qk_l2norm_in_kernel, use_p_times_alpha, chunk_size=64,
@@ -1761,6 +1814,7 @@ def precond_gated_delta_rule_fused_recurrent(*args, **settings):
     return _precond_gdr(fused_recurrent_precond_gated_delta_rule, *args, **settings)
 
 
+@_exact
 def precond_gated_delta_rule_ref(
     q, k, v, g_atk, g, beta_atk, beta, log_atk_scale, h0, a0, use_qk_l2norm_in_kernel, scale, use_initial_state,
     output_final_state, transpose_state_layout, x, varlen, split_seed,
@@ -1833,6 +1887,7 @@ def precond_kda_fused_recurrent(*args, **settings):
     return _precond_kda(fused_recurrent_precond_kda, *args, **settings)
 
 
+@_exact
 def precond_kda_ref(
     q, k, v, g, g_atk, beta_atk, beta, log_atk_scale, h0, a0, scale, use_initial_state, output_final_state,
     transpose_state_layout, x, varlen, split_seed, use_qk_l2norm_in_kernel=True,
@@ -1923,6 +1978,7 @@ def iso_kdn_fused_recurrent(*args, **settings):
     return _iso_kdn(fused_recurrent_iso_kdn, *args, **settings)
 
 
+@_exact
 def iso_kdn_ref(
     q, k, v, g, omega, r, h0, c0, scale, use_initial_state, output_final_state, info_scale,
     use_qk_l2norm_in_kernel, state_v_first, varlen, split_seed,
@@ -1973,6 +2029,7 @@ def iso_kdn_gain_kernel(g, omega, r, c0, use_initial_state, output_final_state, 
     return _outputs(beta, ct)
 
 
+@_exact
 def iso_kdn_gain_ref(g, omega, r, c0, use_initial_state, output_final_state, info_scale, varlen, split_seed):
     def step(g, omega, r, c):
         k = torch.full_like(g, g.shape[-1] ** -0.5)
@@ -2082,6 +2139,7 @@ def gka_fused_recurrent(*args, **settings):
     return _gka(fused_recurrent_gka, *args, **settings)
 
 
+@_exact
 def gka_ref(q, k, v, g, gk, alpha, hkk0, hkv0, gates, use_alpha, scale, ridge_ratio, num_iter, use_initial_state,
             output_final_state, varlen, split_seed):
     exact = torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v, g, gk, alpha, hkk0, hkv0))
@@ -2153,6 +2211,7 @@ def mesa_net_chunk(q, k, v, g, beta, lamb, hkk0, hkv0, use_initial_state, output
     return (o, hkk, hkv) if output_final_state else o
 
 
+@_exact
 def mesa_net_ref(q, k, v, g, beta, lamb, hkk0, hkv0, use_initial_state, output_final_state, use_qk_l2norm_in_kernel, varlen, split_seed):
     if use_qk_l2norm_in_kernel:
         q, k = _l2(q), _l2(k)
@@ -2188,6 +2247,7 @@ def mesa_net_decoding(q, k, v, g, lamb, beta, hkk0, hkv0, max_CG_iteration):
     return tuple(mesa_net_decoding_one_step(q, k, v, g, 0.25 + 0.75 * lamb, beta, hkk0, hkv0, max_CG_iteration))
 
 
+@_exact
 def mesa_net_decoding_ref(q, k, v, g, lamb, beta, hkk0, hkv0, max_CG_iteration):
     hkk0, hkv0 = _mesa_state(hkk0, hkv0)
     return naive_mesa_net_decoding_one_step(
@@ -2226,6 +2286,7 @@ def path_attn_parallel(q, k, v, w, beta, g, use_gate, scale, varlen, split_seed)
     return o
 
 
+@_exact
 def path_attn_ref(q, k, v, w, beta, g, use_gate, scale, varlen, split_seed):
     q, g = _heads(q, g)
 
@@ -2256,6 +2317,7 @@ def parallax_parallel(q, r, k, v, window_size, scale, varlen, split_seed):
     return parallel_parallax(q, r, k, v, scale=scale, window_size=window_size, cu_seqlens=cu_seqlens)
 
 
+@_exact
 def parallax_ref(q, r, k, v, window_size, scale, varlen, split_seed):
     q, r = _heads(q, r)
 
@@ -2329,6 +2391,7 @@ def nsa_parallel(q, k, v, **settings):
     return _nsa(parallel_nsa, q, k, v, **settings)
 
 
+@_exact
 def nsa_ref(q, k, v, **settings):
     return _nsa(naive_nsa, q, k, v, **settings)
 
@@ -2367,10 +2430,11 @@ def wall_attn_parallel(q, k, v, g, g_scalar, sink_bias, use_g_scalar, use_sink_b
     )
 
 
+@_exact
 def wall_attn_ref(q, k, v, g, g_scalar, sink_bias, use_g_scalar, use_sink_bias, window_size, scale, varlen, split_seed):
     q, g, g_scalar = _heads(q, g, g_scalar)
     (q, k, v, g, g_scalar), cu_seqlens = _varlen((q, k, v, g, g_scalar), varlen, split_seed)
-    # The naive reference computes in float32 and cannot mix in float64.
+    # The naive reference computes in float32 and cannot mix in another dtype.
     q, k, v, g, g_scalar, sink_bias = _f32(q, k, v, g, g_scalar, sink_bias)
     # It takes prefix sums of g with fla's Triton cumsum, which has no
     # autograd; a PyTorch cumsum gives the reference gradients for g.
@@ -2426,6 +2490,7 @@ def attnres_fused(query, residuals, rms_weight, output_rms_weight, use_output_no
     )
 
 
+@_exact
 def attnres_ref(query, residuals, rms_weight, output_rms_weight, use_output_norm, rms_eps, scale, return_weights, checkpoint_level):
     return naive_attnres(
         query, list(residuals.unbind(0)), rms_weight,
@@ -2450,6 +2515,7 @@ def hc_pre_fused(x, pre):
     return fused_hc_pre(x, pre)
 
 
+@_exact
 def hc_pre_ref(x, pre):
     return naive_hc_pre(x, pre)
 
@@ -2463,6 +2529,7 @@ def hc_post_fused(x, branch, post, mixing, use_mixing):
     return fused_hc_post(x, branch, post, mixing if use_mixing else None)
 
 
+@_exact
 def hc_post_ref(x, branch, post, mixing, use_mixing):
     return naive_hc_post(x, branch, post, mixing if use_mixing else None)
 
@@ -2498,6 +2565,7 @@ def log_linear_attn_chunk(q, k, v, g, level_scales, scale, varlen, split_seed):
     return chunk_log_linear_attn(q, k, v, g, level_scales, cu_seqlens=cu_seqlens, scale=scale)[0]
 
 
+@_exact
 def log_linear_attn_ref(q, k, v, g, level_scales, scale, varlen, split_seed):
     v, g, level_scales = _heads(v, g, level_scales)
 
@@ -2561,6 +2629,7 @@ def ttt_linear_fused_chunk(*args, **settings):
     return _ttt(fused_chunk_ttt_linear, *args, **settings)
 
 
+@_exact
 def ttt_linear_ref(q, k, v, w, b, eta, h0, hb0, chunk_size, scale, eps, use_initial_state, output_final_state, varlen, split_seed):
     def step(q, k, v, eta, state):
         h, hb = state if state is not None else (None, None)
@@ -2615,6 +2684,7 @@ def slstm_fused_recurrent(x, recurrent_weight, h0, c0, n0, m0, use_initial_state
     return _outputs(y, tuple(s.detach() for s in final) if output_final_state else None)
 
 
+@_exact
 def slstm_ref(x, recurrent_weight, h0, c0, n0, m0, use_initial_state, output_final_state, varlen, split_seed):
     def step(x, state):
         return naive_recurrent_slstm(
@@ -2679,6 +2749,7 @@ def iplr_delta_rule_fused_recurrent(*args, **settings):
     return _plr(fused_recurrent_iplr_delta_rule, *args, decay=False, **settings)
 
 
+@_exact
 def _plr_ref(q, k, v, kk, c, gk, h0, scale, use_initial_state, output_final_state, varlen, split_seed, reverse=False, decay=True):
     a, b = -kk, kk * c
 
@@ -2737,6 +2808,7 @@ def rwkv7_gate_output_correction(o, r, k, r_k, v, g):
     return gate_output_correction(o.flatten(2), r, k, r_k, v, g.flatten(2))
 
 
+@_exact
 def rwkv7_gate_output_correction_ref(o, r, k, r_k, v, g):
     return naive_gate_output_correction(o.flatten(2), r, k, r_k, v, g.flatten(2))
 
@@ -2803,8 +2875,13 @@ def cyfa_fused_recurrent(*args, **settings):
     return _cyfa(fused_recurrent_cyfa, *args, **settings)
 
 
+@_exact
 def cyfa_ref(*args, checkpoint_level=0, **settings):
-    return _cyfa(naive_recurrent_cyfa, *args, **settings)
+    # fla caches the Fourier basis of the readout. The kernels share that cache,
+    # so the reference builds its own basis, in the dtype it computes in.
+    uncached = cyfa_utils._readout_basis.__wrapped__
+    with unittest.mock.patch.object(cyfa_utils, "_readout_basis", uncached):
+        return _cyfa(naive_recurrent_cyfa, *args, **settings)
 
 
 # l2norm and rms_norm also fuzz their backward ("-backward" targets). They go
@@ -2959,6 +3036,7 @@ def rotary(x, cos, sin, interleaved):
     return fla_rotary_embedding(x, c, s, interleaved=interleaved)
 
 
+@_exact
 def rotary_ref(x, cos, sin, interleaved):
     c, s = _rope_tables(cos, sin, x.shape[-1])
     return fla_rotary_embedding_ref(x, c, s, interleaved=interleaved)
