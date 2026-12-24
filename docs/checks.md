@@ -203,3 +203,11 @@ were rounding noise, not bugs:
   float32, takes rstd from that sum and saves the sum in the residual dtype,
   as fla does. The backward rebuilds xhat from the rounded sum, so with one
   column one float16 step of the sum moves dx by 8% (issue 56).
+- **Exact references in float64.** The rules above need an exact answer. fla's
+  naive functions cast their inputs to float32, so on float64 inputs they
+  return float32 rounding noise, and their same-dtype error is 0 because it is
+  measured against themselves. In issue 105 q and k are orthogonal, so the
+  exact GDN-2 output is 0. The naive reference returned up to 1.1e-8 and the
+  kernel 5.6e-9, and one element did not move at all when the inputs were
+  perturbed. The GDN-2 reference now runs the naive function in float64
+  (`_Float64Naive` in the fla targets).

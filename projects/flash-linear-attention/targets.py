@@ -10,9 +10,11 @@ fused-recurrent and parallel implementations of an op are each compared
 against fla's own ``naive_`` reference for that op, a plain PyTorch loop over
 time steps. fla's naive functions compute in float32 whatever they are given,
 so tolerances are relative to the largest element of each output, as in
-fla's own tests.
+fla's own tests. Under _Float64Naive a naive function keeps float64 inputs in
+float64, so its answer is exact (GDN-2 uses it).
 """
 
+import contextlib
 import math
 import random
 import unittest.mock
@@ -122,6 +124,7 @@ from fla.ops.rwkv7.gate_output_correction import gate_output_correction
 from fla.ops.rwkv7.naive import naive_gate_output_correction
 from fla.ops.cyfa import chunk_cyfa, fused_recurrent_cyfa
 from fla.ops.cyfa.naive import naive_recurrent_cyfa
+from torch.overrides import TorchFunctionMode
 
 from gpu_kernel_fuzz import Dim, Params, Seed, Target, Tensor
 from gpu_kernel_fuzz.spec import VALUE_DISTRIBUTIONS
@@ -364,6 +367,22 @@ def _naive(step, tensors, state=None, varlen=False, split_seed=0, reverse=False)
         outs.append(o)
         finals.append(final)
     return torch.cat(outs, 1), _cat_states(finals)
+
+
+class _Float64Naive(TorchFunctionMode):
+    """Run a naive reference that casts everything to float32 in float64 instead.
+
+    In float32 the "exact" answer has rounding noise of its own, and the
+    reference's error in the case dtype, measured against itself, is 0.
+    """
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        def widen(x):
+            return torch.float64 if x is torch.float32 else x
+
+        if func is torch.Tensor.float:
+            func = torch.Tensor.double
+        return func(*map(widen, args), **{k: widen(v) for k, v in (kwargs or {}).items()})
 
 
 def _v_first(state, state_v_first):
@@ -1031,9 +1050,11 @@ def gdn2_ref(
         q, k = _l2(q), _l2(k)
 
     def step(q, k, v, g, b, w, h):
-        return naive_recurrent_gdn2(
-            q=q, k=k, v=v, g=g, b=b, w=w, scale=scale, initial_state=h, output_final_state=output_final_state
-        )
+        # float64 inputs ask for the exact answer (issue 105).
+        with _Float64Naive() if q.dtype == torch.float64 else contextlib.nullcontext():
+            return naive_recurrent_gdn2(
+                q=q, k=k, v=v, g=g, b=b, w=w, scale=scale, initial_state=h, output_final_state=output_final_state
+            )
 
     o, ht = _naive(step, (q, k, v, g, b, w), h0 if use_initial_state else None, varlen, split_seed)
     return _outputs(o, _v_first(ht, state_v_first))
